@@ -6,10 +6,22 @@
         "7bc04bea10e51dc345e2f8f3800ad975c65445c9c73d8b50356d4c0809d64068"
       ]
     },
+    "Game2.rez": {
+      "origin": "Steam 版，场景贴图的来源",
+      "sha256": [
+        "8a4d5213a9e25a912cfe7d94e7e154fdd0fd7387d3a763d13d17dae59386546f"
+      ]
+    },
     "gamep6.REZ": {
       "origin": "Killer App Mod 1.1b，英语，16:9",
       "sha256": [
         "c7162360d7267d932efdc8881b9b1aaa7e70effe7d0ff64e0ebbe93772ed1afe"
+      ]
+    },
+    "PAUSE.PCX": {
+      "origin": "Killer App Mod 1.1b 安装程序里的 Retail/REZ/INTERFACE/169/PAUSE.PCX",
+      "sha256": [
+        "d21626c5333849843355eec848c4d50187e83c16b4b473b0af20576ec598a0df"
       ]
     },
     "Lithtech.exe": {

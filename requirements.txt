@@ -1,3 +1,5 @@
 fonttools
+numpy
+opencv-python-headless
 pefile
 Pillow

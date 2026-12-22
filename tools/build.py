@@ -127,10 +127,11 @@ def main():
         for i, t in enumerate(textures):
             files[FONTS + "%s_%03d.DTX" % (name, i)] = t
     images = ROOT / "build/images"
-    if images.is_dir():
-        for path in sorted(images.rglob("*")):
-            if path.is_file():
-                files[path.relative_to(images).as_posix().upper()] = path.read_bytes()
+    if not images.is_dir():
+        fail("run images.py first")
+    for path in sorted(images.rglob("*")):
+        if path.is_file():
+            files[path.relative_to(images).as_posix().upper()] = path.read_bytes()
     target = a.out / "Tron2_zh-CN.rez"
     rez.write(str(target), files)
     print("%d characters, %d files, %d bytes, sha256 %s" % (len(chars), len(files), target.stat().st_size, sha256(target)))
