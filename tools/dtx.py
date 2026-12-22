@@ -4,6 +4,7 @@ import struct
 from PIL import Image
 
 HEADER = 164
+COMMAND = 36
 RAW, DXT1, DXT3, DXT5 = 3, 4, 5, 6
 
 
@@ -30,13 +31,24 @@ def decode(data):
     return Image.frombytes("RGBA", (w, h), raw, "bcn", {DXT1: 1, DXT3: 2, DXT5: 3}[form])
 
 
-def encode(template, image):
-    """Store the image uncompressed, keeping flags, mipmap count and trailing sections of the original."""
+def encode(template, image, enlarged=1):
+    """Store the image uncompressed, keeping flags, mipmap count and trailing sections of the original.
+
+    A picture enlarged by a power of two gets the smaller levels as well, down to the old ones, and a
+    note with the factor in its command text: the plugin then still reports the old size to the game.
+    """
     w, h, mips, form = info(template)
     end = HEADER + sum(level_size(max(1, w >> i), max(1, h >> i), form) for i in range(mips))
     head = bytearray(template[:HEADER])
     struct.pack_into("<HH", head, 8, image.width, image.height)
     head[26] = RAW
+    if enlarged > 1:
+        note = b"Enlarged %d" % enlarged
+        if any(head[COMMAND:COMMAND + 1]):
+            raise ValueError("the texture already has a command text")
+        head[COMMAND:HEADER] = note.ljust(HEADER - COMMAND, b"\0")
+        mips += enlarged.bit_length() - 1
+        struct.pack_into("<H", head, 12, mips)
     out = bytes(head)
     for i in range(mips):
         size = max(1, image.width >> i), max(1, image.height >> i)

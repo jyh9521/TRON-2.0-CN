@@ -184,7 +184,7 @@ DWORD WINAPI hookFormatMessageA(DWORD flags, LPCVOID source, DWORD id, DWORD lan
 // ---------------------------------------------------------------- imports
 
 HMODULE WINAPI hookLoadLibraryA(LPCSTR name);
-struct ShellHooks { bool subtitles, messages, prompts; };
+struct ShellHooks { bool subtitles, messages, prompts, elements; };
 void hookShell(HMODULE shell, ShellHooks& done);
 
 bool replacePointer(void** slot, void* value) {
@@ -568,6 +568,64 @@ bool hookEngine(HMODULE engine) {
            replacePointer(reinterpret_cast<void**>(at(0x58DCC0)), reinterpret_cast<void*>(hookFontWidth));
 }
 
+// Everything drawn flat on the picture ends in one of these calls of the graphics interface:
+// device->DrawPrimitiveUP(type, count, vertices, size of a vertex). The engine passes a copy of
+// its own; the vertices with screen positions are 14h or 1Ch bytes long.
+bool g_drawing;
+bool enlargedVertices(DWORD type, UINT count, void* vertices, UINT size);
+HRESULT WINAPI drawFlat(void* device, DWORD type, UINT count, void* vertices, UINT size) {
+    enlargedVertices(type, count, vertices, size);
+    using Draw = HRESULT(WINAPI*)(void*, DWORD, UINT, const void*, UINT);
+    return (*reinterpret_cast<Draw* const*>(device))[0x14C / 4](device, type, count, vertices, size);
+}
+
+// Some textures of the display come in a larger version. Their command text says "Enlarged 4", and the
+// game is told the old size, because it derives the size on the picture and texture positions from it.
+// A texture: +00h its data (header text at +2Ch) or null while it is not loaded, +24h flags.
+using TextureSize = int(__stdcall*)(void*, uint32_t*, uint32_t*);
+TextureSize g_textureSize;
+int __stdcall originalSize(void* texture, uint32_t* width, uint32_t* height) {
+    const int result = g_textureSize(texture, width, height);
+    if (result || !texture) return result;
+    auto data = static_cast<const char* const*>(texture);
+    if (!*data) reinterpret_cast<int(__cdecl*)(void*)>(0x465D80)(texture);  // the engine's own loader
+    if (*data && !strncmp(*data + 0x2C, "Enlarged ", 9)) {
+        const int factor = (*data)[0x35] - '0';
+        if (factor > 1 && factor < 9) {
+            *width /= factor;
+            *height /= factor;
+        }
+    }
+    return result;
+}
+
+bool hookDrawing(HMODULE engine) {
+    if (reinterpret_cast<uintptr_t>(engine) != kImageBase) return false;
+    static const uint8_t kSize[] = {0x8B, 0x44, 0x24, 0x04, 0x83, 0xEC, 0x3C, 0x85, 0xC0};
+    static const uint8_t kLoader[] = {0xB8, 0x20, 0x15, 0x00, 0x00, 0xE8};
+    static const uint8_t kText[] = {0x83, 0xC0, 0x2C, 0x8D, 0x4C, 0x24, 0x30};  // add eax, 2Ch: the header text
+    auto sizeSlot = reinterpret_cast<void**>(0x587B50);  // seventh method of the texture interface
+    if (!matches(reinterpret_cast<uint8_t*>(0x4222E0), kSize, sizeof kSize) || !matches(reinterpret_cast<uint8_t*>(0x465D80), kLoader, sizeof kLoader) ||
+        !matches(reinterpret_cast<uint8_t*>(0x465EB9), kText, sizeof kText) || *sizeSlot != reinterpret_cast<void*>(0x4222E0)) return false;
+    constexpr uintptr_t kFirst = 0x41E070, kLast = 0x421960;
+    constexpr size_t kCalls = 48;
+    auto at = reinterpret_cast<uint8_t*>(kFirst);
+    if (!matches(at, at, 0)) return false;
+    uint8_t* sites[kCalls];
+    size_t n = 0;
+    static const uint8_t kOffset[] = {0x4C, 0x01, 0x00, 0x00};
+    for (; at < reinterpret_cast<uint8_t*>(kLast); ++at) {
+        if (at[0] != 0xFF || (at[1] & 0xF8) != 0x90 || memcmp(at + 2, kOffset, sizeof kOffset)) continue;  // call [reg+14Ch]
+        if (n == kCalls) return false;
+        sites[n++] = at;
+    }
+    if (n != kCalls) return false;
+    for (uint8_t* site : sites)
+        if (!branch(site, 6, 0xE8, reinterpret_cast<void (*)()>(drawFlat))) return false;
+    g_textureSize = reinterpret_cast<TextureSize>(0x4222E0);
+    return replacePointer(sizeSlot, reinterpret_cast<void*>(originalSize));
+}
+
 // The game creates its subtitles aligned to the left edge of their text box, so
 // short lines sit left of the middle in every language. Asks for centred lines.
 bool centreSubtitles(HMODULE shell) {
@@ -642,10 +700,269 @@ bool enlargePrompts(HMODULE shell) {
     return branch(base + 0x33A4C, 6, 0xE8, promptHook);
 }
 
+// Many parts of the display on top of the 3D picture (health and energy, weapons, permissions, the
+// numbered choices and others) have a fixed size in pixels as well, some mix it with scaled parts.
+// While such a part works, it sees a picture of about 1280 by 720 of the same shape, and
+// everything it draws is enlarged to the real picture on the way to the graphics card.
+struct Enlarged {
+    int depth;
+    bool active;
+    float x, y;           // real pixels per pixel the part sees
+    uint8_t* screen;
+    uint8_t real[16];     // +44h: scale against 640 by 480, +4Ch: size in pixels
+    void* back[64];
+} g_enlarged;
+
+float pictureScale(const uint8_t* screen) {
+    const int width = *reinterpret_cast<const int*>(screen + 0x4C), height = *reinterpret_cast<const int*>(screen + 0x50);
+    return std::max(1.0f, std::min(width / 1280.0f, height / 720.0f));
+}
+
+void beginEnlarged() {
+    uint8_t* screen = g_interface ? *g_interface : nullptr;
+    if (!screen) return;
+    const int width = *reinterpret_cast<const int*>(screen + 0x4C), height = *reinterpret_cast<const int*>(screen + 0x50);
+    const float scale = pictureScale(screen);
+    if (scale == 1) return;
+    const int seen[2] = {static_cast<int>(width / scale + 0.5f), static_cast<int>(height / scale + 0.5f)};
+    const float against[2] = {seen[0] / 640.0f, seen[1] / 480.0f};
+    memcpy(g_enlarged.real, screen + 0x44, sizeof g_enlarged.real);
+    memcpy(screen + 0x44, against, sizeof against);
+    memcpy(screen + 0x4C, seen, sizeof seen);
+    g_enlarged.x = static_cast<float>(width) / seen[0];
+    g_enlarged.y = static_cast<float>(height) / seen[1];
+    g_enlarged.screen = screen;
+    g_enlarged.active = true;
+}
+
+bool enlargedVertices(DWORD type, UINT count, void* vertices, UINT size) {
+    if (!g_enlarged.active || (size != 0x14 && size != 0x1C)) return false;
+    enum { Points = 1, Lines, LineStrip, Triangles, TriangleStrip, TriangleFan };
+    const UINT n = type == Points ? count : type == Lines ? count * 2 : type == LineStrip ? count + 1 :
+                   type == Triangles ? count * 3 : type == TriangleStrip || type == TriangleFan ? count + 2 : 0;
+    auto at = static_cast<uint8_t*>(vertices);
+    for (UINT i = 0; i < n; ++i, at += size) {
+        auto position = reinterpret_cast<float*>(at);
+        position[0] *= g_enlarged.x;
+        position[1] *= g_enlarged.y;
+    }
+    return n != 0;
+}
+
+// The methods take different arguments and clear them from the stack themselves. So the return
+// address is kept here and the method returns to leaveEnlarged instead.
+void __cdecl enterEnlarged(void* back) {
+    if (g_enlarged.depth == _countof(g_enlarged.back)) __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+    if (!g_enlarged.depth) beginEnlarged();
+    g_enlarged.back[g_enlarged.depth++] = back;
+}
+void* __cdecl endEnlarged() {
+    void* back = g_enlarged.back[--g_enlarged.depth];
+    if (!g_enlarged.depth && g_enlarged.active) {
+        memcpy(g_enlarged.screen + 0x44, g_enlarged.real, sizeof g_enlarged.real);
+        g_enlarged.active = false;
+    }
+    return back;
+}
+__declspec(naked) void leaveEnlarged() {
+    __asm {
+        push eax                         // room for the return address
+        pushad
+        call endEnlarged
+        mov [esp + 20h], eax
+        popad
+        ret
+    }
+}
+// eax: the method, ecx: its object.
+__declspec(naked) void callEnlarged() {
+    __asm {
+        push ecx
+        push eax
+        push dword ptr [esp + 8]
+        call enterEnlarged
+        add esp, 4
+        pop eax
+        pop ecx
+        mov dword ptr [esp], offset leaveEnlarged
+        jmp eax
+    }
+}
+
+// Small pieces of code: mov eax, method; jmp callEnlarged.
+class Entries {
+public:
+    void* add(void* method) {
+        if (!next_) {
+            next_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, kSize, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+            end_ = next_ + kSize;
+        }
+        if (!next_ || next_ + 16 > end_) return nullptr;
+        uint8_t* entry = next_;
+        next_ += 16;
+        entry[0] = 0xB8;
+        memcpy(entry + 1, &method, 4);
+        entry[5] = 0xE9;
+        const int32_t distance = static_cast<int32_t>(reinterpret_cast<uint8_t*>(callEnlarged) - (entry + 10));
+        memcpy(entry + 6, &distance, 4);
+        return entry;
+    }
+private:
+    static constexpr size_t kSize = 0x1000;
+    uint8_t *next_ = nullptr, *end_ = nullptr;
+};
+
+// The arrows for the turns in the light cycle races belong to the interface: +28B8Ch, +28B90h.
+uint8_t* g_turnArrows;
+void* g_turnArrowsMethod;
+void* g_spriteMethod;
+void* g_spriteEnlarged;
+__declspec(naked) void turnArrowsHook() {
+    __asm {
+        mov g_turnArrows, ecx
+        jmp dword ptr [g_turnArrowsMethod]
+    }
+}
+__declspec(naked) void spriteHook() {
+    __asm {
+        mov eax, g_turnArrows
+        test eax, eax
+        jz plain
+        cmp ecx, [eax + 28B8Ch]
+        je arrow
+        cmp ecx, [eax + 28B90h]
+        je arrow
+    plain:
+        jmp dword ptr [g_spriteMethod]
+    arrow:
+        jmp dword ptr [g_spriteEnlarged]
+    }
+}
+
+// The crosshair has the right size, except for the turning mark on a locked target.
+float g_markSize = 32;
+void* g_crosshairMethod;
+void __cdecl sizeMark() {
+    if (const uint8_t* screen = *g_interface) g_markSize = 32 * pictureScale(screen);
+}
+__declspec(naked) void crosshairHook() {
+    __asm {
+        push ecx
+        call sizeMark
+        pop ecx
+        jmp dword ptr [g_crosshairMethod]
+    }
+}
+bool enlargeMark(uint8_t* base) {
+    const uintptr_t sites[] = {0x25AFF, 0x25B09};
+    uint8_t expected[6] = {0xD8, 0x0D};  // fmul dword ptr [32.0]
+    const uint8_t* size = base + 0x1EAD00;
+    memcpy(expected + 2, &size, 4);
+    for (uintptr_t site : sites)
+        if (!matches(base + site, expected, sizeof expected)) return false;
+    const float* own = &g_markSize;
+    for (uintptr_t site : sites) {
+        DWORD old;
+        if (!VirtualProtect(base + site, sizeof expected, PAGE_EXECUTE_READWRITE, &old)) return false;
+        memcpy(base + site + 2, &own, 4);
+        VirtualProtect(base + site, sizeof expected, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), base + site, sizeof expected);
+    }
+    return true;
+}
+
+// Points a five-byte call to another function.
+bool redirect(uint8_t* site, void* target) {
+    return branch(site, 5, 0xE8, reinterpret_cast<void (*)()>(target));
+}
+
+bool enlargeElements(HMODULE shell) {
+    if (!g_interface) return false;
+    auto base = reinterpret_cast<uint8_t*>(shell);
+    // Method tables of the parts, with two of their entries: draw (4) and update (5).
+    struct { uint32_t table, draw, update; } const parts[] = {
+        {0x1EAC1C, 0x0230B0, 0x023160},  // armour
+        {0x1EAE6C, 0x02B690, 0x02B740},  // energy transfer
+        {0x1EAEB4, 0x02C010, 0x02C580},  // health and energy
+        {0x1EB064, 0x0320E0, 0x0323B0},  // match statistics
+        {0x1EB09C, 0x032E00, 0x032F70},  // permissions
+        {0x1EB10C, 0x033D40, 0x033E90},  // running procedures
+        {0x1EB180, 0x0354A0, 0x035890},  // progress and objectives
+        {0x1EB2EC, 0x041270, 0x133CB0},  // numbered choices
+        {0x1EB364, 0x042210, 0x0425C0},  // weapon
+        {0x1EACCC, 0x024450, 0x024A10},  // weapon selection
+        {0x1EB26C, 0x03D600, 0x03D990},  // utility subroutines
+        {0x1EAF7C, 0x02F750, 0x02F890},  // light cycle: lives
+        {0x1EAFF4, 0x030BC0, 0x030C70},  // light cycle: riders
+        {0x1EAF3C, 0x02EA90, 0x02EBA0},  // light cycle: circuit
+        {0x1EB02C, 0x031A50, 0x031AA0},  // light cycle: speed
+        {0x1EADD4, 0x028340, 0x028970},  // disc arena: matches
+        {0x1EAE14, 0x029EA0, 0x02A050},  // disc arena: scores
+        {0x1EAD94, 0x026A70, 0x026B60},  // deathmatch scores
+        {0x1EB2A4, 0x03DD00, 0x03DE10},  // team scores
+        {0x1EB1C0, 0x037680, 0x037A80},  // scores
+        {0x1EF2C8, 0x159AE0, 0x159B20},  // chat line
+    };
+    // Calls that reach such parts, the panel with details of a subroutine and the arrows directly.
+    struct { uint32_t site, target; } const calls[] = {
+        {0x0A6AEA, 0x040920}, {0x0BED40, 0x133E90},                        // show numbered choices
+        {0x0851D7, 0x01DD60}, {0x0A5FE9, 0x01DD60}, {0x085F8F, 0x01E780},  // subroutine details
+        {0x0A841D, 0x01E780}, {0x086009, 0x01F7C0}, {0x0A863B, 0x01F7C0},
+        {0x0131CE, 0x0A7810}, {0x0131E2, 0x0A7810}, {0x158EB2, 0x1587F0},  // arrows: place, draw
+        {0x025624, 0x0259E0},                                              // crosshair
+    };
+    auto slot = [&](uint32_t table, int i) { return reinterpret_cast<uint8_t**>(base + table) + i; };
+    for (auto& p : parts)
+        if (!matches(base + p.table, base + p.table, 0) || *slot(p.table, 4) != base + p.draw || *slot(p.table, 5) != base + p.update) return false;
+    for (auto& c : calls) {
+        int32_t distance;
+        static const uint8_t kCall[] = {0xE8};
+        if (!matches(base + c.site, kCall, 1)) return false;
+        memcpy(&distance, base + c.site + 1, 4);
+        if (base + c.site + 5 + distance != base + c.target) return false;
+    }
+
+    if (!enlargeMark(base)) return false;
+    Entries entries;
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const IMAGE_SECTION_HEADER* text = IMAGE_FIRST_SECTION(nt);
+    const uint8_t *first = base + text->VirtualAddress, *last = first + text->Misc.VirtualSize;
+    for (auto& p : parts)
+        for (int i = 1; i <= 14; ++i) {
+            uint8_t* method = *slot(p.table, i);
+            if (method < first || method >= last) break;  // the table ends here
+            if (i >= 7 && i <= 12) continue;              // these only return values
+            void* entry = entries.add(method);
+            if (!entry || !replacePointer(reinterpret_cast<void**>(slot(p.table, i)), entry)) return false;
+        }
+    for (auto& c : calls) {
+        void* target = base + c.target;
+        if (c.target == 0x0259E0) {
+            g_crosshairMethod = target;
+            if (!redirect(base + c.site, reinterpret_cast<void*>(crosshairHook))) return false;
+            continue;
+        }
+        if (c.target == 0x0A7810) {
+            g_turnArrowsMethod = target;
+            target = reinterpret_cast<void*>(turnArrowsHook);
+        }
+        void* entry = entries.add(target);
+        if (!entry) return false;
+        if (c.target == 0x1587F0) {
+            g_spriteMethod = target;
+            g_spriteEnlarged = entry;
+            entry = reinterpret_cast<void*>(spriteHook);
+        }
+        if (!redirect(base + c.site, entry)) return false;
+    }
+    return true;
+}
+
 void hookShell(HMODULE shell, ShellHooks& done) {
     done.subtitles |= centreSubtitles(shell);
     done.messages |= alignMessages(shell);
     done.prompts |= enlargePrompts(shell);
+    done.elements |= g_drawing && enlargeElements(shell);
 }
 
 }  // namespace
@@ -668,10 +985,11 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     loadPairs();
     HMODULE engine = GetModuleHandleW(nullptr);
     bool font = hookEngine(engine);
+    g_drawing = hookDrawing(engine);
     int imports = hookImports(engine);
     ShellHooks shell{};
     imports += hookLoadedGameModules(shell);
-    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d messages=%d prompts=%d words=%zu", font, imports,
-                shell.subtitles, shell.messages, shell.prompts, g_pairCount);
+    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d messages=%d prompts=%d elements=%d words=%zu", font, imports,
+                shell.subtitles, shell.messages, shell.prompts, shell.elements, g_pairCount);
     return TRUE;
 }

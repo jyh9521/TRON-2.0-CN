@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winternl.h>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -225,6 +226,119 @@ __declspec(noinline) static int runPromptHook(uint8_t* hook, uint8_t* prompts, i
     return kept;
 }
 
+// ------------------------------------------------ enlarged parts of the display
+
+struct Draw { DWORD type; UINT count, size; float x[4], y[4]; };
+static std::vector<Draw> g_draws;
+static int g_seen[2];
+static float g_seenScale[2];
+static uint8_t* g_screen;
+static void* g_deviceTable[256];
+static Fake g_device{g_deviceTable};
+static void* __cdecl currentDevice() { return &g_device; }
+static HRESULT WINAPI deviceDraw(void*, DWORD type, UINT count, const uint8_t* v, UINT size) {
+    Draw d{type, count, size};
+    for (int i = 0; i < 4; ++i, v += size) { memcpy(&d.x[i], v, 4); memcpy(&d.y[i], v + 4, 4); }
+    g_draws.push_back(d);
+    return 0;
+}
+static HRESULT WINAPI deviceTwo(void*, DWORD) { return 0; }
+static HRESULT WINAPI deviceThree(void*, DWORD, DWORD) { return 0; }
+static HRESULT WINAPI deviceFour(void*, DWORD, DWORD, DWORD) { return 0; }
+static void __cdecl noTexture() {}
+static void __fastcall seeScreen(void*, int) {
+    memcpy(g_seen, g_screen + 0x4C, 8);
+    memcpy(g_seenScale, g_screen + 0x44, 8);
+}
+
+// The game's own armour display, through its own method table, drawn by the engine's own code.
+static void testElements(uint8_t* code) {
+    static uint8_t drawing[0x4000], interfaceManager[0x29000], client[0x2000], part[0x400], screen[0x100], player[0x100], state[0x1000], cross[0x200];
+    for (auto& slot : g_deviceTable) slot = reinterpret_cast<void*>(missing);
+    g_deviceTable[0x14C / 4] = reinterpret_cast<void*>(deviceDraw);
+    // View, vertex format and shader; transforms, render states, textures; texture stages, samplers.
+    for (int i : {0xBC, 0xC0, 0x164, 0x170}) g_deviceTable[i / 4] = reinterpret_cast<void*>(deviceTwo);
+    for (int i : {0xB0, 0xB4, 0xE4, 0xE8, 0x100, 0x104}) g_deviceTable[i / 4] = reinterpret_cast<void*>(deviceThree);
+    for (int i : {0x108, 0x10C, 0x110, 0x114}) g_deviceTable[i / 4] = reinterpret_cast<void*>(deviceFour);
+    static void* device = &g_device;
+    *reinterpret_cast<void***>(0x5D9AA8) = &device;
+    *reinterpret_cast<void**>(0x5D5E90) = reinterpret_cast<void*>(currentDevice);
+    *reinterpret_cast<void**>(0x5D5EAC) = *reinterpret_cast<void**>(0x5D5EB0) = reinterpret_cast<void*>(noTexture);
+    field<uint32_t>(drawing, 0) = 0x587A10;
+    g_screen = screen;
+    interfaceManager[0x28BC0] = 1;
+    field<uint8_t*>(code, 0x270154) = drawing;
+    field<uint8_t*>(code, 0x271BDC) = interfaceManager;
+    field<uint8_t*>(code, 0x2714D4) = client;
+    field<uint8_t*>(code, 0x271774) = screen;
+    field<uint8_t*>(code, 0x2716B0) = player;
+    field<uint8_t*>(player, 0x28) = state;
+    state[0x876] = 1;
+    void* table[16];
+    memcpy(table, code + 0x1EAC1C, sizeof table);
+    table[6] = reinterpret_cast<void*>(seeScreen);
+    struct { int width, height, seenWide, seenTall; float mark; } const pictures[] = {
+        {640, 480, 640, 480, 32}, {800, 600, 800, 600, 32}, {1280, 720, 1280, 720, 32}, {1920, 1080, 1280, 720, 48},
+        {1600, 1200, 1280, 960, 40}, {2560, 1440, 1280, 720, 64}, {3440, 1440, 1720, 720, 64}, {3840, 2160, 1280, 720, 96}, {7680, 4320, 1280, 720, 192}};
+    for (auto& picture : pictures) {
+        field<float>(screen, 0x44) = picture.width / 640.f;
+        field<float>(screen, 0x48) = picture.height / 480.f;
+        field<int>(screen, 0x4C) = picture.width;
+        field<int>(screen, 0x50) = picture.height;
+        uint8_t before[sizeof screen];
+        memcpy(before, screen, sizeof screen);
+        memset(part, 0, sizeof part);
+        field<void*>(part, 0) = table;
+        part[0x10] = 1;
+        field<float>(part, 0x14) = -1;
+        g_seen[0] = g_seen[1] = 0;
+        method<int>(part, 5);  // update: the picture has changed, so it asks for a new layout
+        CHECK(g_seen[0] == picture.seenWide && g_seen[1] == picture.seenTall);
+        CHECK(g_seenScale[0] == picture.seenWide / 640.f && g_seenScale[1] == picture.seenTall / 480.f);
+        CHECK(!memcmp(before, screen, sizeof screen));
+        // A frame that touches the right and bottom edges of the picture the part sees.
+        const float right = static_cast<float>(picture.seenWide), bottom = static_cast<float>(picture.seenTall);
+        method<int>(drawing, 0xB8 / 4, part + 0x2C, right - 100, bottom - 50, 100.f, 50.f);
+        g_draws.clear();
+        method<int>(part, 4);
+        CHECK(g_draws.size() == 1);
+        if (g_draws.size() == 1) {
+            const Draw& d = g_draws[0];
+            const float scale = picture.mark / 32;
+            CHECK(d.size == 0x1C && fabsf(d.x[1] - picture.width) < 0.01f && fabsf(d.y[2] - picture.height) < 0.01f);
+            CHECK(fabsf(d.x[1] - d.x[0] - 100 * scale) < 0.01f && fabsf(d.y[2] - d.y[1] - 50 * scale) < 0.01f);
+        }
+        CHECK(field<float>(part, 0x2C) == right - 100);  // the part keeps its own numbers
+        CHECK(!memcmp(before, screen, sizeof screen));
+        // The same frame drawn by anything else stays as it is.
+        g_draws.clear();
+        field<int>(drawing, 0xC) = 1;
+        method<int>(drawing, 0x5C / 4, part + 0x2C, 1);
+        CHECK(g_draws.size() == 1 && g_draws[0].x[0] == right - 100);
+
+        g_draws.clear();
+        field<float>(cross, 0x7C) = 1;
+        reinterpret_cast<void(__fastcall*)(void*)>(code + 0x25629 + field<int32_t>(code, 0x25625))(cross);
+        CHECK(g_draws.size() == 1 && g_draws[0].x[1] - g_draws[0].x[0] == 40);
+        CHECK(*field<float*>(code, 0x25B01) == picture.mark && *field<float*>(code, 0x25B0B) == picture.mark);
+    }
+    // The size of a texture through the engine's own interface: the enlarged ones report the old size.
+    static uint8_t texture[0x60], data[0x100];
+    static Fake sizes{reinterpret_cast<void**>(0x587B38)};
+    field<uint8_t*>(texture, 0) = data;
+    field<uint16_t>(texture, 0x24) = 0x4000;  // size known
+    field<uint16_t>(texture, 0x26) = 256;
+    field<uint16_t>(texture, 0x28) = 128;
+    struct { const char* text; uint32_t width, height; } const notes[] = {{"", 256, 128}, {"DetailTex 1", 256, 128}, {"Enlarged 4", 64, 32}, {"Enlarged 2", 128, 64}};
+    for (auto& note : notes) {
+        strcpy_s(reinterpret_cast<char*>(data + 0x2C), 0x80, note.text);
+        uint32_t width = 0, height = 0;
+        CHECK(reinterpret_cast<int(__stdcall*)(void*, uint32_t*, uint32_t*)>(sizes.table[6])(texture, &width, &height) == 0);
+        CHECK(width == note.width && height == note.height);
+    }
+    printf("enlarged parts: %zu pictures\n", _countof(pictures));
+}
+
 int main(int argc, char** argv) {
     if (argc < 5) return 2;
     if (!GetEnvironmentVariableA("ENGINE_HOST_CHILD", nullptr, 0)) return relaunch(argv[1]);
@@ -423,7 +537,7 @@ int main(int argc, char** argv) {
     }
     if (shell) {
         auto code = reinterpret_cast<uint8_t*>(shell);
-        CHECK(strstr(reinterpret_cast<const char*(*)()>(GetProcAddress(cres, "LocalizationState"))(), "subtitles=1 messages=1 prompts=1"));
+        CHECK(strstr(reinterpret_cast<const char*(*)()>(GetProcAddress(cres, "LocalizationState"))(), "subtitles=1 messages=1 prompts=1 elements=1"));
         CHECK(code[0xF3B00] == 3 && code[0xF3A83] == 0xE8 && code[0xF3A88] == 0x90);
         uint8_t subtitle[0x100] = {};
         field<int>(subtitle, 0x48) = field<int>(subtitle, 0x54) = 200;
@@ -463,6 +577,8 @@ int main(int argc, char** argv) {
             if (kept != 16 || wide != picture.wide || tall != picture.tall) { ++g_failures; printf("FAIL prompts at %dx%d: %dx%d, eax %d\n", picture.width, picture.height, wide, tall, kept); }
         }
     }
+    AddVectoredExceptionHandler(1, crashed);
+    if (shell) testElements(reinterpret_cast<uint8_t*>(shell));
     // Long text is cut at 1022 characters by the engine; it must not crash.
     p = makeText(font, std::string(500, 'a') + gb(std::wstring(900, L'字').c_str()), 400, h);
     printf("long text keeps %zu characters\n", length(p));

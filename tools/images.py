@@ -445,6 +445,58 @@ def portrait(name, image):
     return paint(image, mask, (255, 255, 255))
 
 
+# Parts of the display on top of the 3D picture, without text. The game draws them pixel by pixel at
+# 1280 by 720 and the plugin enlarges them on larger pictures.
+DISPLAY = "INTERFACE/HUD/"
+ENLARGED = {}  # name: factor
+
+
+def _display():
+    colors = "BLUE", "GREEN", "ORANGE", "PURPLE", "RED", "YELLOW"
+    numbered = [("ARMOR_", range(6)), ("ARMOR_CORRUPT_", range(6)), ("CURRENTWEAPONTAB_", range(1, 5)),
+                ("CURRENTWEAPON_HLTAB_", range(1, 5)), ("PSET_BLUE_", range(1, 9)), ("PSET_ICON_", range(1, 9)),
+                ("RETICLE_PSETS_EMPTY_", range(1, 9)), ("RETICLE_PSETS_FULL_", range(1, 9)), ("RETICLE_PSETS_NEED_", range(1, 9)),
+                ("TRONNUMBER_", range(4))]
+    numbered += [("%s_%s_%s_" % (a, b, c), range(1, 4)) for a in ("LC", "SC") for b in ("LIVES", "RACER") for c in colors]
+    names = [n + str(i) for n, numbers in numbered for i in numbers]
+    names += [a + b for a in ("CONFUSE", "CORRODE", "DISGUISE", "FLASH_BUFFER", "FUZZY_SIGNATURE", "MEGAHURTZ", "PRIMITIVE_CHARGE",
+                              "PROFILER", "SHIELD_PRISM", "TRIANGULATE", "VIRUS_SCAN", "Y_AMP") for b in ("_OFF", "_ON")]
+    names += [a + "_ICON" for a in (
+        "ABUSER BAD_BLOCK BALL BASE_DAMPING BLASTER CLAW CLUSTER CONFUSE CORRODE DEFRAG DISC DISINFECT DRUNKEN_ROCKETS EMAIL "
+        "FLASH_BUFFER FOREIGN_SUBROUTINE FREESTYLE FUZZY_SIGNATURE HELPFILE LOW_LATENCY MEGAHURTZ PERIPHERAL_SEAL PORT PRANKSTER "
+        "PRIMITIVE_CHARGE PROD PROFILER SEQUENCER SHIELD_PRISM SNIPER SUBMASK SUFFUSION SUPPORT_SAFEGUARD TRIANGULATE "
+        "TRUNCATE_PLATE VIDEOARCHIVE VIRAL_SHIELD VIRUS_SCAN YAMP").split()]
+    names += (
+        "ARMOR_BG BALL BALL_DRUNKEN BUILDNOTE_HUDICON CHOOSER_BOX CHOOSER_BOX_WARN CHOOSER_FRAME CHOOSER_FRAME_WARN "
+        "CHOOSER_INSERT_NUMBER_ON CHOOSER_INSERT_OFF CHOOSER_INSERT_ON CIRCLE_EMPTY CIRCLE_FULL CURRENTWEAPON "
+        "CURRENTWEAPON_CORRUPT CURRENTWEAPON_CORRUPT_HL CURRENTWEAPON_EMPTY CURRENTWEAPON_EMPTY_HL CURRENTWEAPON_HL DAMAGEARROW "
+        "DISC DISC_CLUSTER DISC_CLUSTERU DISC_DISC DISC_DISCU DISC_FREESTYLE DISC_FREESTYLEU DISC_SEQUENCER DISC_SEQUENCERU "
+        "ENERGY_INDICATOR EXIT FRAME_LIGHTCYCLE FRAME_LIGHTCYCLE_START HUD LC_PICKUP_FORCEUSE LC_PICKUP_GRAB LC_PICKUP_MISSLE "
+        "LC_PICKUP_RESET LC_PICKUP_SHIELD LC_PICKUP_TRAILSPIKE LC_PICKUP_TURBOBOOST LC_PICKUP_TURBOCURSE LC_PICKUP_WALLEXTENDER "
+        "PLAYING_GAME PROCINDICATOR_BG PROCINDICATOR_BG_FULL PROCINDICATOR_FRAME PROC_DEFRAG_INDICATORICON "
+        "PROC_DISINFECT_INDICATORICON PROC_PORT_INDICATORICON PSET_BASE RETICLE RETICLE_ACTIVATE RETICLE_INNOCENT ROD "
+        "TRANSFER_METER_BG TRANSFER_METER_FG UTILITYBG_CORRUPT UTILITY_BG UTILITY_HL WAITING_FOR_MATCH WAITING_FOR_TOURNAMENT "
+        "WEAPON_CHOOSER").split()
+    ENLARGED.update((DISPLAY + n, 4) for n in names)
+    ENLARGED.update((DISPLAY + "TURNARROW%s_%d" % (side, i), 2) for side in "LR" for i in range(5))
+
+
+_display()
+
+
+@picture(*ENLARGED)
+def display(name, image):
+    pixels = np.array(image.convert("RGBA"))
+    seen = pixels[..., 3] > 0
+    if seen.any() and not seen.all():
+        # Invisible pixels are often black: give them the colour of the nearest visible one, or the edges turn dark.
+        _, nearest = cv2.distanceTransformWithLabels((~seen).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+        colors = np.zeros((nearest.max() + 1, 3), np.uint8)
+        colors[nearest[seen]] = pixels[seen][:, :3]
+        pixels[~seen, :3] = colors[nearest[~seen]]
+    return Image.fromarray(enlarge(pixels, ENLARGED[name]))
+
+
 def scan(image, mask, color):
     """Text under scan lines: every other row is darker, as in the original."""
     array = np.array(mask).astype(float)
@@ -560,12 +612,12 @@ def main():
         PICTURES_SOURCE[name] = dtx.decode(data)
     with ProcessPoolExecutor(4, initializer=set_sources, initargs=(PICTURES_SOURCE,)) as pool:
         for name, out in zip(PICTURES, pool.map(redraw, PICTURES)):
-            scale = PROMPT_SCALE if "/PORTRAIT_" in name else 1
+            scale = PROMPT_SCALE if "/PORTRAIT_" in name else ENLARGED.get(name, 1)
             if out.size != tuple(n * scale for n in PICTURES_SOURCE[name].size):
                 raise SystemExit("images: size of %s changed" % name)
             target = a.out / (name + ".DTX")
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(dtx.encode(raw[name], out))
+            target.write_bytes(dtx.encode(raw[name], out, ENLARGED.get(name, 1)))
     original = Image.open(io.BytesIO(pause_file.read_bytes()))
     out = pause(original.convert("RGBA")).convert("RGB")
     target = a.out / "INTERFACE/PAUSE.PCX"
