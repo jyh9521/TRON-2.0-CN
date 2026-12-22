@@ -7,8 +7,11 @@ struct Payload {
     std::string version;
     std::string sha256;               // of the add-on archive
     std::string launcherSha256;       // of the launcher library
-    std::vector<unsigned char> cab;   // holds both files
+    std::string manualSha256[2];      // of the help files, in the order of kManuals in core.cpp
+    std::vector<unsigned char> cab;   // holds all files
 };
+
+Payload readPayload(const std::string& info, std::vector<unsigned char> cab);  // info: payload.txt
 
 enum class State {
     NoGame,        // the folder is not TRON 2.0
@@ -16,7 +19,7 @@ enum class State {
     WrongMod,      // Lithtech.exe is not the one from Killer App Mod 1.1b
     Ready,         // nothing installed yet
     Installed,     // this version is installed
-    Incomplete,    // this version, but the launcher part is missing or was undone, for example by a file check in Steam
+    Incomplete,    // this version, but the launcher or a help file is missing or was undone, for example by a file check in Steam
     OtherVersion,  // another version that this installer wrote
     Foreign,       // a file with our name that the installer did not write, or that was changed later
 };

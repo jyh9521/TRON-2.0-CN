@@ -41,6 +41,18 @@
       "sha256": [
         "803cb895837395517e3aecfa19939669c5f0c0d2188d9371b6a91cfcbbdf61eb"
       ]
+    },
+    "Tron.chm": {
+      "origin": "Steam 版，启动器的帮助手册",
+      "sha256": [
+        "51ac271efee5a14d843a27c456d3fdb7aceccf1ba47ffab8db373611a212eedf"
+      ]
+    },
+    "Multiplayer_Expansion_Patch_Help.chm": {
+      "origin": "Steam 版，多人游戏扩展补丁的手册",
+      "sha256": [
+        "e8a17626222d1d0d6ee75b0d9054742df8921ac3c918b1996e61ec618925fc35"
+      ]
     }
   }
 }

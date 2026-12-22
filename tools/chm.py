@@ -65,7 +65,7 @@ def window(title, topic, contents, index):
     properties = 0x20 | 0x100 | 0x40000  # three panes, contents follow the page, remembered position
     buttons = 1 << 1 | 1 << 2 | 1 << 3 | 1 << 6 | 1 << 13  # hide, back, forward, home, print
     w = struct.pack("<IIIIIIII4iI", 196, 0, at["Main"], valid, properties, at[title], 0, 0, 80, 60, 1180, 860, 0)
-    w += struct.pack("<6I", *[0] * 6) + struct.pack("<I4i", 260, 0, 0, 0, 0)
+    w += struct.pack("<6I", *[0] * 6) + struct.pack("<I4i", 330, 0, 0, 0, 0)
     w += struct.pack("<4I", at[contents], at[index], at[topic], at[topic]) + struct.pack("<5I", buttons, 0, 0, 0, 0)
     w += bytes(20) + struct.pack("<I", 30) + struct.pack("<4I", *[0] * 4) + struct.pack("<4i", 0, 0, 0, 0) + struct.pack("<II", 0, 0)
     return struct.pack("<II", 1, len(w)) + w, strings

@@ -7,6 +7,7 @@ made from the local game files; only the text, its place and its look are record
 """
 import argparse
 import io
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -407,14 +408,39 @@ def loading_frame(name, image):
     return rgb
 
 
+PROMPT_SCALE = 4
+
+
+def enlarge(array, k):
+    """Enlarge without stair steps, then steepen every edge between its two sides."""
+    big = array.astype(np.float32)
+    size = (array.shape[1] * k, array.shape[0] * k)
+    big = cv2.GaussianBlur(cv2.resize(big, size, interpolation=cv2.INTER_CUBIC), (0, 0), k * 0.3)
+    around = np.ones((k + 1, k + 1), np.uint8)
+    low, high = cv2.erode(big, around), cv2.dilate(big, around)
+    share = np.clip((big - low) / np.maximum(high - low, 1), 0, 1)
+    steep = np.clip((share - 0.5) * 2.2 + 0.5, 0, 1)
+    out = low + (high - low) * steep
+    return out.clip(0, 255).round().astype(np.uint8)
+
+
 @picture(*("INTERFACE/PORTRAITS/PORTRAIT_" + n for n in ("HELPFILE", "LEVELUP", "OBJECTIVES", "SUBROUTINES")))
 def portrait(name, image):
-    """Narrow bold letters in the frame at the bottom."""
+    """Narrow bold letters in the frame at the bottom.
+
+    The prompts are shown at up to three times their old size, so they are rebuilt four times as
+    large: the soft plates are enlarged, all shapes with a hard edge get their edge back.
+    """
+    k = PROMPT_SCALE
     text = {"FILE": "帮助文件", "ELUP": "升级", "IVES": "任务更新", "INES": "子程序"}[name[-4:]]
     box = (25, 43, 84, 53)
     image = flat_plate(image, box)
     alpha = flat_plate(Image.merge("RGB", [image.getchannel("A")] * 3), box).getchannel("R")
-    mask = layer(image.size, [Text(text, 53.5, 47.6, 10.5, weight=800, anchor="m", spacing={2: 8, 3: 4, 4: 2.5}[len(text)])])
+    size = image.width * k, image.height * k
+    plate = enlarge(np.dstack([np.array(image.convert("RGB")), np.array(alpha)]), k)
+    image = Image.fromarray(plate)
+    alpha = image.getchannel("A")
+    mask = layer(size, [Text(text, 53.5 * k, 47.8 * k, 10.5 * k, weight=800, anchor="m", spacing={2: 8, 3: 4, 4: 2.5}[len(text)] * k)])
     image.putalpha(ImageChops.lighter(alpha, mask))
     return paint(image, mask, (255, 255, 255))
 
@@ -503,6 +529,14 @@ def launcher_title(image, items, top, bottom, edge):
 
 # ---- program -------------------------------------------------------------------------------
 
+def set_sources(sources):
+    PICTURES_SOURCE.update(sources)
+
+
+def redraw(name):
+    return PICTURES[name](name, PICTURES_SOURCE[name].copy())
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--game", type=Path, required=True)
@@ -524,13 +558,14 @@ def main():
         raise SystemExit("images: missing " + ", ".join(sorted(missing)))
     for name, data in raw.items():
         PICTURES_SOURCE[name] = dtx.decode(data)
-    for name, function in PICTURES.items():
-        out = function(name, PICTURES_SOURCE[name].copy())
-        if out.size != PICTURES_SOURCE[name].size:
-            raise SystemExit("images: size of %s changed" % name)
-        target = a.out / (name + ".DTX")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(dtx.encode(raw[name], out))
+    with ProcessPoolExecutor(4, initializer=set_sources, initargs=(PICTURES_SOURCE,)) as pool:
+        for name, out in zip(PICTURES, pool.map(redraw, PICTURES)):
+            scale = PROMPT_SCALE if "/PORTRAIT_" in name else 1
+            if out.size != tuple(n * scale for n in PICTURES_SOURCE[name].size):
+                raise SystemExit("images: size of %s changed" % name)
+            target = a.out / (name + ".DTX")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(dtx.encode(raw[name], out))
     original = Image.open(io.BytesIO(pause_file.read_bytes()))
     out = pause(original.convert("RGBA")).convert("RGB")
     target = a.out / "INTERFACE/PAUSE.PCX"

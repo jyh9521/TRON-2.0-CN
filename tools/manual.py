@@ -16,6 +16,8 @@ import sys
 import urllib.parse
 from pathlib import Path
 
+from PIL import Image
+
 import chm
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -24,6 +26,7 @@ ART = ROOT / "build/manual_art"
 BOOKS = {"Tron.chm": "TRON 2.0 电子手册", "Multiplayer_Expansion_Patch_Help.chm": "TRON 2.0 多人游戏扩展补丁手册"}
 ORIGINALS = {"51ac271efee5a14d843a27c456d3fdb7aceccf1ba47ffab8db373611a212eedf",
              "e8a17626222d1d0d6ee75b0d9054742df8921ac3c918b1996e61ec618925fc35"}
+WIDEST = 480
 INLINE = {"a", "b", "i", "u", "em", "strong", "span", "font", "img", "sub", "sup", "small", "big"}
 TOKEN = re.compile(r"""(?s)(<!--.*?-->|<script\b.*?</script>|<style\b.*?</style>|<[a-z/!?](?:[^>"]|"[^"]*")*>)""", re.I)
 NAME = re.compile(r"</?\s*([a-zA-Z0-9]+)")
@@ -136,11 +139,36 @@ def fill(text, tags):
 
 
 def style(text):
-    """Chinese letter shapes, readable sizes, and one background picture instead of tiles."""
+    """Chinese letter shapes, readable sizes, and at most one column of the background picture instead of tiles."""
     text = re.sub(r"(?i)font-family:\s*(Arial(, sans-serif)?|Symbol)", 'font-family: Microsoft YaHei, Arial', text)
     text = re.sub(r"(?i)font-size:\s*(8|9)(\.0)?pt", "font-size: 10pt", text)
-    text = re.sub(r"(?i)(background-attachment:\s*fixed;?)", "background-attachment: fixed; background-repeat: no-repeat;", text)
-    return re.sub(r"(?i)background-color:\s*transparent", "background-color: #000000", text)
+    text = re.sub(r"(?i)(background-attachment:\s*fixed;?)", "background-attachment: fixed; background-repeat: %s;" %
+                  ("repeat-y" if "tron_bkgrd3" in text else "no-repeat"), text)
+    # The white of two pages was hidden behind the tiles.
+    return re.sub(r"(?i)background-color:\s*(transparent|#ffffff)", "background-color: #000000", text)
+
+
+def scalable(tag):
+    """Give widths and heights in points, so that columns and pictures grow with the text on dense screens."""
+    if not re.search(r'(?i)style="[^"]*(?<![-\w])width:\s*[\d.]+px', tag):
+        return tag
+    tag = re.sub(r'(?i)\s(width|height)="?\d+(px)?"?(?=[\s>])', "", tag)
+    return re.sub(r'(?i)((?<![-\w])(?:width|height|margin-left|padding-left|padding-right):\s*)([\d.]+)px',
+                  lambda m: "%s%gpt" % (m.group(1), float(m.group(2)) * 0.75), tag)
+
+
+def size(tag):
+    """Show a redrawn picture at its own size, unless it is wider than a page should be."""
+    name = re.search(r'(?i)src="([^"]+)"', tag)
+    if not name or not (ART / name.group(1)).exists():
+        return tag
+    width, height = Image.open(ART / name.group(1)).size
+    if width > WIDEST:
+        width, height = WIDEST, round(height * WIDEST / width)
+    for key, value in (("width", width), ("height", height)):
+        tag = re.sub(r'(?i)(?<![-\w])%s="\d+"' % key, '%s="%d"' % (key, value), tag)
+        tag = re.sub(r'(?i)(?<![-\w])%s:\s*\d+px' % key, "%s: %dpx" % (key, value), tag)
+    return tag
 
 
 def page(text, done):
@@ -148,6 +176,8 @@ def page(text, done):
     for part, tags in lines(text):
         out.append(part if tags is None else fill(done[digest(part)], tags))
     text = "".join(out)
+    text = re.sub(r"(?is)<img\b[^>]*>", lambda m: size(m.group(0)), text)
+    text = re.sub(r"(?is)<(?:img|table|col|td|th)\b[^>]*>", lambda m: scalable(m.group(0)), text)
     text = re.sub(r"(?i)charset=windows-1252", "charset=utf-8", text)
     text = re.sub(r"(?is)<style.*?</style>", lambda m: style(m.group(0)), text)
     text = re.sub(r'(?is)style="[^"]*"', lambda m: style(m.group(0)), text)
@@ -157,13 +187,15 @@ def page(text, done):
 def book(chm_path, folder, done, out):
     unpack(chm_path, folder)
     name = folder.name
+    art = json.loads((ART / "sources.json").read_text(encoding="utf-8")) if (ART / "sources.json").exists() else {}
+    if not art:
+        print("  note: run manual_art.py, then this again, for the pictures")
     files = {}
     for f in sorted(folder.iterdir()):
         data = f.read_bytes()
         kind = f.suffix.lower()
-        redrawn = ART / f.name
-        if redrawn.exists():
-            data = redrawn.read_bytes()
+        if hashlib.sha256(data).hexdigest() in art:  # one picture has different names in the two books
+            data = (ART / art[hashlib.sha256(data).hexdigest()]).read_bytes()
         elif kind in (".htm", ".html"):
             data = page(data.decode("cp1252"), done).encode("utf-8")
         elif kind in (".hhc", ".hhk"):
@@ -178,6 +210,12 @@ def book(chm_path, folder, done, out):
     chm.write(out, files, title=BOOKS[chm_path.name], topic="Main_Menu.htm", contents=contents, index=index,
               font="Microsoft YaHei,9,134", name=name)
     return files
+
+
+def original(game, name):
+    """The English file, also when the installer has put it aside."""
+    kept = game / (name + ".en")
+    return kept if kept.exists() else game / name
 
 
 def verify(path, files):
@@ -206,7 +244,7 @@ if __name__ == "__main__":
     done = json.loads(LOCALE.read_text(encoding="utf-8")) if LOCALE.exists() else {}
     if not a.list:
         for name in BOOKS:
-            source = a.game / name
+            source = original(a.game, name)
             if hashlib.sha256(source.read_bytes()).hexdigest() not in ORIGINALS:
                 fail("%s is not the original file" % source)
             files = book(source, a.out / name[:-4], done, a.out / name)
@@ -216,7 +254,7 @@ if __name__ == "__main__":
     out, seen = [], {}
     for book in BOOKS:
         folder = a.out / book[:-4]
-        unpack(a.game / book, folder)
+        unpack(original(a.game, book), folder)
         for text, page in english(folder).items():
             if text not in seen and digest(text) not in done:
                 out.append((page, text))

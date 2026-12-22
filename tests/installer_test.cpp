@@ -1,5 +1,5 @@
 // Drives the installer's file operations on a disposable folder.
-// usage: installer_test FOLDER LITHTECH_EXE TRON_EXE PAYLOAD_CAB PAYLOAD_TXT
+// usage: installer_test FOLDER LITHTECH_EXE TRON_EXE PAYLOAD_CAB PAYLOAD_TXT TRON_CHM EXPANSION_CHM
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <cstdio>
@@ -26,16 +26,17 @@ static void write(const std::wstring& p, const std::string& s) {
 static bool there(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc < 6) return 2;
+    if (argc < 8) return 2;
     const std::wstring game = argv[1], retail = game + L"\\Custom\\Mods\\Retail\\", addon = retail + L"Tron2_zh-CN.rez",
-                       exe = game + L"\\TRON.exe", library = game + L"\\TRONC.dll";
-    Payload p;
-    p.cab = read(argv[4]);
+                       exe = game + L"\\TRON.exe", library = game + L"\\TRONC.dll",
+                       manuals[] = {game + L"\\Tron.chm", game + L"\\Multiplayer_Expansion_Patch_Help.chm"};
+    const std::string english[] = {sha256File(argv[6]), sha256File(argv[7])};
+    const auto manualsAre = [&](const std::string& a, const std::string& b) { return sha256File(manuals[0]) == a && sha256File(manuals[1]) == b; };
+    const auto kept = [&](int i) { return there(manuals[i] + L".en"); };
     const auto info = read(argv[5]);
-    const std::string text(info.begin(), info.end());
+    Payload p = readPayload(std::string(info.begin(), info.end()), read(argv[4]));
     p.version = "2";
-    p.sha256 = text.substr(text.find('\n') + 1, 64);
-    p.launcherSha256 = text.substr(text.find('\n') + 66, 64);
+    for (const std::string& s : {p.sha256, p.launcherSha256, p.manualSha256[0], p.manualSha256[1]}) CHECK(s.size() == 64);
 
     CHECK(inspect(game, p) == State::NoGame);
     write(game + L"\\Game.rez", "x");
@@ -101,6 +102,39 @@ int wmain(int argc, wchar_t** argv) {
 
     const auto mod = read(retail + L"Killer_App_Mod.REZ");
     CHECK(std::string(mod.begin(), mod.end()) == "mod");
+    DeleteFileW(addon.c_str());
+    uninstall(game, p);
+
+    // Help files: replaced, kept, repaired and put back.
+    for (int i = 0; i < 2; ++i) CopyFileW(argv[6 + i], manuals[i].c_str(), FALSE);
+    CHECK(!install(game, bad).ok && manualsAre(english[0], english[1]) && !kept(0) && !there(manuals[0] + L".new"));
+    CHECK(install(game, p).ok && inspect(game, p) == State::Installed && manualsAre(p.manualSha256[0], p.manualSha256[1]));
+    CHECK(sha256File(manuals[0] + L".en") == english[0] && sha256File(manuals[1] + L".en") == english[1] && !there(manuals[1] + L".new"));
+    CHECK(install(game, p).ok && sha256File(manuals[0] + L".en") == english[0]);
+    CopyFileW(argv[6], manuals[0].c_str(), FALSE);
+    CHECK(inspect(game, p) == State::Incomplete && install(game, p).ok && manualsAre(p.manualSha256[0], p.manualSha256[1]));
+    HANDLE open = CreateFileW(manuals[1].c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(!uninstall(game, p).ok && there(addon));
+    CloseHandle(open);
+    CHECK(uninstall(game, p).ok && manualsAre(english[0], english[1]) && !kept(0) && !kept(1) && sha256File(exe) == original);
+    open = CreateFileW(manuals[0].c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(!install(game, p).ok && !there(addon) && manualsAre(english[0], english[1]));
+    CloseHandle(open);
+    CHECK(uninstall(game, p).ok && sha256File(exe) == original && manualsAre(english[0], english[1]));
+
+    // An older Chinese help file from the record is updated; the backup stays the English one.
+    CHECK(install(game, p).ok);
+    write(manuals[0], "older help");
+    write(retail + L"Tron2_zh-CN.install", "1\n" + p.sha256 + "\n" + p.launcherSha256 + "\n" + sha256File(manuals[0]) + "\n" + p.manualSha256[1] + "\n");
+    CHECK(inspect(game, p) == State::Incomplete && install(game, p).ok && manualsAre(p.manualSha256[0], p.manualSha256[1]));
+    // Without a backup the Chinese file is better than none. A file of someone else is left alone.
+    DeleteFileW((manuals[0] + L".en").c_str());
+    CHECK(uninstall(game, p).ok && manualsAre(p.manualSha256[0], english[1]));
+    write(manuals[0], "another help");
+    const std::string other = sha256File(manuals[0]);
+    CHECK(install(game, p).ok && inspect(game, p) == State::Installed && manualsAre(other, p.manualSha256[1]) && !kept(0));
+    CHECK(uninstall(game, p).ok && manualsAre(other, english[1]));
+
     printf(g_failures ? "%d FAILED\n" : "all checks passed\n", g_failures);
     return g_failures ? 1 : 0;
 }

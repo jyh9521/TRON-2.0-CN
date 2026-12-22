@@ -1,9 +1,10 @@
-"""Pack the add-on and the launcher library into a single-file installer and test its file operations.
+"""Pack the add-on, the launcher library and the help files into a single-file installer and test its file operations.
 
-usage: build_installer.py --version TEXT [--engine LITHTECH_EXE --launcher TRON_EXE]
+usage: build_installer.py --version TEXT [--engine LITHTECH_EXE --launcher TRON_EXE --game GAME_DIR]
 
-Needs the results of build.py and launcher.py and the MSVC x86 build tools. With --engine and
---launcher (the two programs from Killer App Mod 1.1b) the installation tests run in a temporary folder.
+Needs the results of build.py, launcher.py and manual.py and the MSVC x86 build tools. With --engine and
+--launcher (the two programs from Killer App Mod 1.1b) and --game (for the English help files) the
+installation tests run in a temporary folder.
 """
 import argparse
 import hashlib
@@ -18,6 +19,7 @@ from PIL import Image, ImageDraw
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "src/installer"
 WORK = ROOT / "build/installer"
+MANUALS = ("Tron.chm", "Multiplayer_Expansion_Patch_Help.chm")
 VSWHERE = Path(os.environ.get("ProgramFiles(x86)", "")) / "Microsoft Visual Studio/Installer/vswhere.exe"
 
 
@@ -32,12 +34,12 @@ def icon(path):
     image.save(path, sizes=[(n, n) for n in (16, 20, 24, 32, 48, 64, 128, 256)])
 
 
-def cabinet(archive, library, target):
+def cabinet(files, target):
     ddf = target.with_suffix(".ddf")
     ddf.write_text("\n".join((
         ".Set CabinetNameTemplate=" + target.name, '.Set DiskDirectoryTemplate="%s"' % target.parent, ".Set MaxDiskSize=0",
         ".Set Cabinet=on", ".Set Compress=on", ".Set CompressionType=LZX", ".Set CompressionMemory=21",
-        ".Set InfFileName=nul", ".Set RptFileName=nul", '"%s" addon.rez' % archive, '"%s" launcher.dll' % library)) + "\n", encoding="ascii")
+        ".Set InfFileName=nul", ".Set RptFileName=nul", *('"%s" %s' % (path, name) for name, path in files.items()))) + "\n", encoding="ascii")
     subprocess.run(["makecab", "/F", str(ddf)], check=True, stdout=subprocess.DEVNULL)
 
 
@@ -66,20 +68,24 @@ def main():
     p.add_argument("--version", required=True)
     p.add_argument("--engine", type=Path)
     p.add_argument("--launcher", type=Path)
+    p.add_argument("--game", type=Path)
     a = p.parse_args()
     library = ROOT / "build/launcher/TRONC.dll"
     archive = ROOT / "build/addon/Tron2_zh-CN.rez"
+    manuals = [ROOT / "build/manual" / name for name in MANUALS]
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     WORK.mkdir(parents=True, exist_ok=True)
     for f in SOURCE.iterdir():
         shutil.copy2(f, WORK / f.name)
     icon(WORK / "app.ico")
-    cabinet(archive, library, WORK / "payload.cab")
-    (WORK / "payload.txt").write_bytes(("%s\n%s\n%s\n" % (a.version, digest, hashlib.sha256(library.read_bytes()).hexdigest())).encode("ascii"))
+    files = {"addon.rez": archive, "launcher.dll": library, "manual1.chm": manuals[0], "manual2.chm": manuals[1]}
+    cabinet(files, WORK / "payload.cab")
+    (WORK / "payload.txt").write_bytes("".join(line + "\n" for line in [a.version] + [hashlib.sha256(f.read_bytes()).hexdigest() for f in files.values()]).encode("ascii"))
     compile_all()
-    if a.engine and a.launcher:
+    if a.engine and a.launcher and a.game:
+        originals = [a.game / (name + ".en") if (a.game / (name + ".en")).exists() else a.game / name for name in MANUALS]
         with tempfile.TemporaryDirectory() as folder:
-            subprocess.run([str(WORK / "addon_files_test.exe"), folder, str(a.engine.resolve()), str(a.launcher.resolve()), str(WORK / "payload.cab"), str(WORK / "payload.txt")], check=True)
+            subprocess.run([str(WORK / "addon_files_test.exe"), folder, str(a.engine.resolve()), str(a.launcher.resolve()), str(WORK / "payload.cab"), str(WORK / "payload.txt"), *map(str, originals)], check=True)
     target = ROOT / "dist" / ("Tron2-zh-CN-%s.exe" % a.version)
     target.parent.mkdir(exist_ok=True)
     shutil.copy2(WORK / "installer.exe", target)

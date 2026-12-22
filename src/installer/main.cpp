@@ -94,13 +94,8 @@ static INT_PTR CALLBACK window(HWND w, UINT message, WPARAM wp, LPARAM) {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     SetDllDirectoryW(L"");
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
-    const auto info = resource(IDR_INFO);  // version, then the SHA-256 of the archive and of the launcher library
-    const std::string text(info.begin(), info.end());
-    const size_t line = text.find('\n');
-    g_payload.version = text.substr(0, line);
-    g_payload.sha256 = text.substr(line + 1, 64);
-    g_payload.launcherSha256 = text.substr(line + 66, 64);
-    g_payload.cab = resource(IDR_CAB);
+    const auto info = resource(IDR_INFO);
+    g_payload = readPayload(std::string(info.begin(), info.end()), resource(IDR_CAB));
     DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_MAIN), nullptr, window, 0);
     CoUninitialize();
     return 0;

@@ -12,7 +12,7 @@
 | `EVILLAB/BASE` 的 `ZS-S003`、`ZS-C004` | 2 | 未来控制工业标牌、电源模块 |
 | `SECURITYM07W/SYMBOLS` 的 `S04` 到 `S07`、`S71`、`S72` | 6 | 人员标识、升降机上下 |
 | `INTERFACE/LOADING`、`INTERFACE/MENU/SPRTEX` | 17 | 读取画面 |
-| `INTERFACE/PORTRAITS` | 4 | 帮助文件、升级、任务更新、子程序提示 |
+| `INTERFACE/PORTRAITS` | 4 | 帮助文件、升级、任务更新、子程序提示；重画为 4 倍分辨率 |
 | `INTERFACE/HUD/HELPIMAGES` | 3 | 帮助文件插图 |
 | `INTERFACE/PAUSE.PCX` | 1 | 暂停画面 |
 
@@ -24,6 +24,16 @@
 |---|---|
 | 按钮的常态、高亮、按下和停用状态 | 58 |
 | 高级选项、显示设置、细节设置、自定义四个页面 | 4 |
+
+## 帮助手册（11 张）
+
+| 文件 | 内容 |
+|---|---|
+| `tron_help_file`、`tron_level_up`、`tron_objective_ping`、`tron_subroutine_ping` | 四个提示图标 |
+| `tron_buildpoints`、`tron_performance_ratings`、`tron_transfer_bar` | 构建点、性能评级、传输进度 |
+| `tron_subroutine-menu`、`tron_lightcycle_scrn` | 子程序菜单、光轮菜单 |
+| `tron_options` | 启动器的高级选项 |
+| `tron_MP_throw` | 多人游戏扩展补丁的标题 |
 
 ## 保留原样
 

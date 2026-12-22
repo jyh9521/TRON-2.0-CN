@@ -13,7 +13,8 @@ namespace {
 const wchar_t kFolder[] = L"\\Custom\\Mods\\Retail\\";
 const wchar_t kMod[] = L"Killer_App_Mod.REZ";
 const wchar_t kAddon[] = L"Tron2_zh-CN.rez";
-const wchar_t kRecord[] = L"Tron2_zh-CN.install";  // version, then the SHA-256 of the add-on and of the launcher library
+// Version, then the SHA-256 of the add-on, the launcher library and the help files; "-" for a part left alone.
+const wchar_t kRecord[] = L"Tron2_zh-CN.install";
 const wchar_t kStaged[] = L"Tron2_zh-CN.new";
 const wchar_t kLauncher[] = L"\\TRON.exe";
 const wchar_t kLauncherStaged[] = L"\\TRON.exe.new";
@@ -24,6 +25,15 @@ const size_t kNameAt = 0x12e70;
 const char kNameOld[] = "WINMM", kNameNew[] = "TRONC";
 const char kLauncherOld[] = "803cb895837395517e3aecfa19939669c5f0c0d2188d9371b6a91cfcbbdf61eb";
 const char kLauncherNew[] = "aba244b56a06ea31ffa9dcc7aacc5ba8c6011bda8b11aad2e479076c7f6646dd";
+// The English help files stay beside the Chinese ones under another name.
+struct Manual { const wchar_t* name; const wchar_t* kept; const char* original; };
+const Manual kManuals[2] = {
+    {L"\\Tron.chm", L"\\Tron.chm.en", "51ac271efee5a14d843a27c456d3fdb7aceccf1ba47ffab8db373611a212eedf"},
+    {L"\\Multiplayer_Expansion_Patch_Help.chm", L"\\Multiplayer_Expansion_Patch_Help.chm.en",
+     "e8a17626222d1d0d6ee75b0d9054742df8921ac3c918b1996e61ec618925fc35"}};
+const wchar_t kNew[] = L".new";
+const int kParts = 4;  // add-on, launcher library, help files
+const wchar_t* const kPacked[kParts] = {L"addon.rez", L"launcher.dll", L"manual1.chm", L"manual2.chm"};
 const char kEngine[] = "63abeda1d8a003538811f12cecec91ef31ace229b95bb35e02042be24592a9ca";
 
 bool exists(const wstring& p) {
@@ -61,7 +71,7 @@ bool writeAll(const wstring& path, const void* data, size_t size) {
 string readRecord(const wstring& path, int line = 1) {
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return {};
-    char b[256];
+    char b[1024];
     DWORD n = 0;
     ReadFile(f, b, sizeof b, &n, nullptr);
     CloseHandle(f);
@@ -71,7 +81,7 @@ string readRecord(const wstring& path, int line = 1) {
         at = s.find('\n', at);
         if (at++ == string::npos) return {};
     }
-    s = s.substr(at, 64);
+    s = s.substr(at, s.find('\n', at) - at);
     return s.size() == 64 ? s : string();
 }
 
@@ -88,9 +98,13 @@ bool gameRunning() {
 UINT CALLBACK extractOne(PVOID context, UINT message, UINT_PTR p1, UINT_PTR) {
     if (message == SPFILENOTIFY_FILEINCABINET) {
         auto info = reinterpret_cast<FILE_IN_CABINET_INFO_W*>(p1);
-        const auto targets = static_cast<const wstring*>(context);  // the add-on, then the launcher library
-        wcscpy_s(info->FullTargetName, targets[_wcsicmp(info->NameInCabinet, L"addon.rez") ? 1 : 0].c_str());
-        return FILEOP_DOIT;
+        const auto targets = static_cast<const wstring*>(context);  // in the order of kPacked
+        for (int i = 0; i < kParts; ++i)
+            if (!_wcsicmp(info->NameInCabinet, kPacked[i])) {
+                wcscpy_s(info->FullTargetName, targets[i].c_str());
+                return FILEOP_DOIT;
+            }
+        return FILEOP_SKIP;
     }
     if (message == SPFILENOTIFY_FILEEXTRACTED) return reinterpret_cast<FILEPATHS_W*>(p1)->Win32Error;
     return NO_ERROR;
@@ -123,6 +137,31 @@ bool renameImport(const wstring& game, const char* from, const char* to, const c
     return ok;
 }
 
+enum class Help { Original, Ours, Missing, Other };
+
+Help help(const wstring& game, const Payload& payload, int i) {
+    const wstring path = game + kManuals[i].name;
+    const string now = sha256File(path);
+    if (now.empty()) return exists(path) ? Help::Other : Help::Missing;
+    if (now == kManuals[i].original) return Help::Original;
+    return now == payload.manualSha256[i] || now == readRecord(game + kFolder + kRecord, 3 + i) ? Help::Ours : Help::Other;
+}
+
+// Keeps the English file under its other name and puts the staged one in its place.
+bool replaceHelp(const wstring& game, const Payload& payload, int i, const wstring& staged) {
+    const wstring path = game + kManuals[i].name, kept = game + kManuals[i].kept;
+    const Help h = help(game, payload, i);
+    if (h != Help::Original && h != Help::Ours) return true;
+    if (h == Help::Ours) return replace(staged, path);
+    if (exists(kept) && sha256File(kept) != kManuals[i].original) { SetLastError(ERROR_FILE_EXISTS); return false; }
+    if (!replace(path, kept)) return false;
+    if (replace(staged, path)) return true;
+    const DWORD e = GetLastError();
+    replace(kept, path);
+    SetLastError(e);
+    return false;
+}
+
 wstring registry(HKEY root, const wchar_t* key, const wchar_t* value) {
     wchar_t b[MAX_PATH * 2];
     DWORD size = sizeof b;
@@ -153,6 +192,18 @@ string sha256File(const wstring& path) {
     return out;
 }
 
+Payload readPayload(const string& info, std::vector<unsigned char> cab) {
+    string line[5];
+    size_t at = 0;
+    for (string& l : line) {
+        const size_t end = info.find('\n', at);
+        if (end == string::npos) break;
+        l = info.substr(at, end - at);
+        at = end + 1;
+    }
+    return {line[0], line[1], line[2], {line[3], line[4]}, std::move(cab)};
+}
+
 Launcher launcher(const wstring& game) {
     const string now = sha256File(game + kLauncher);
     return now == kLauncherOld ? Launcher::Original : now == kLauncherNew ? Launcher::Changed : Launcher::Other;
@@ -166,7 +217,11 @@ State inspect(const wstring& game, const Payload& payload) {
         const string now = sha256File(folder + kAddon);
         if (now == payload.sha256) {
             const Launcher l = launcher(game);
-            const bool whole = l == Launcher::Other || (l == Launcher::Changed && sha256File(game + kLibrary) == payload.launcherSha256);
+            bool whole = l == Launcher::Other || (l == Launcher::Changed && sha256File(game + kLibrary) == payload.launcherSha256);
+            for (int i = 0; i < 2; ++i) {
+                const Help h = help(game, payload, i);
+                whole = whole && (h == Help::Missing || h == Help::Other || (h == Help::Ours && sha256File(game + kManuals[i].name) == payload.manualSha256[i]));
+            }
             return whole ? State::Installed : State::Incomplete;
         }
         return !now.empty() && now == readRecord(folder + kRecord) ? State::OtherVersion : State::Foreign;
@@ -181,7 +236,7 @@ wstring describe(State state) {
     case State::WrongMod: return L"Lithtech.exe 不是 Killer App Mod 1.1b 的版本，请先安装 Killer App Mod 1.1b";
     case State::Ready: return L"可以安装";
     case State::Installed: return L"已安装这个版本";
-    case State::Incomplete: return L"启动器的汉化缺失，点“修复”补上";
+    case State::Incomplete: return L"启动器或帮助手册的汉化缺失，点“修复”补上";
     case State::OtherVersion: return L"已安装其他版本，点“安装”更新";
     case State::Foreign: return L"Custom\\Mods\\Retail 里已有内容不明的 Tron2_zh-CN.rez，请先把它移走";
     }
@@ -193,7 +248,8 @@ Result install(const wstring& game, const Payload& payload) {
     if (state == State::NoGame || state == State::NoMod || state == State::WrongMod || state == State::Foreign) return {false, describe(state)};
     if (sha256File(game + L"\\Lithtech.exe") != kEngine) return {false, describe(State::WrongMod)};
     if (gameRunning()) return {false, L"请先退出游戏和启动器"};
-    const wstring folder = game + kFolder, staged[] = {folder + kStaged, game + kLibraryStaged};
+    const wstring folder = game + kFolder;
+    const wstring staged[kParts] = {folder + kStaged, game + kLibraryStaged, game + kManuals[0].name + kNew, game + kManuals[1].name + kNew};
     const Launcher l = launcher(game);
     const string library = sha256File(game + kLibrary);
     const bool ours = library.empty() ? !exists(game + kLibrary) : library == payload.launcherSha256 || library == readRecord(folder + kRecord, 2);
@@ -204,17 +260,21 @@ Result install(const wstring& game, const Payload& payload) {
         wstring error;
         if (!writeAll(cab, payload.cab.data(), payload.cab.size())) error = reason(L"无法写入临时文件");
         else if (!SetupIterateCabinetW(cab, 0, extractOne, const_cast<wstring*>(staged))) error = reason(L"无法写入游戏目录");
-        else if (sha256File(staged[0]) != payload.sha256 || sha256File(staged[1]) != payload.launcherSha256) error = L"解出的文件校验失败，安装程序可能已损坏";
+        else if (sha256File(staged[0]) != payload.sha256 || sha256File(staged[1]) != payload.launcherSha256 ||
+                 sha256File(staged[2]) != payload.manualSha256[0] || sha256File(staged[3]) != payload.manualSha256[1]) error = L"解出的文件校验失败，安装程序可能已损坏";
         else if (withLauncher && !replace(staged[1], game + kLibrary)) error = reason(L"无法写入启动器组件，请确认启动器已经退出");
         else if (withLauncher && l == Launcher::Original && !renameImport(game, kNameOld, kNameNew, kLauncherNew)) {
             error = reason(L"无法修改 TRON.exe，请确认启动器已经退出");
             DeleteFileW((game + kLibrary).c_str());
+        } else if (!replaceHelp(game, payload, 0, staged[2]) || !replaceHelp(game, payload, 1, staged[3])) {
+            error = reason(L"无法替换帮助手册，请先关闭帮助窗口");
         } else if (!replace(staged[0], folder + kAddon)) error = reason(L"无法替换原有的插件文件，请确认游戏已经退出");
         DeleteFileW(cab);
         for (const wstring& s : staged) DeleteFileW(s.c_str());
         if (!error.empty()) return {false, error};
     }
-    const string record = payload.version + "\n" + payload.sha256 + "\n" + (withLauncher ? payload.launcherSha256 + "\n" : "");
+    string record = payload.version + "\n" + payload.sha256 + "\n" + (withLauncher ? payload.launcherSha256 : "-") + "\n";
+    for (int i = 0; i < 2; ++i) record += (sha256File(game + kManuals[i].name) == payload.manualSha256[i] ? payload.manualSha256[i] : "-") + "\n";
     if (!writeAll(folder + kRecord, record.data(), record.size())) return {false, reason(L"无法写入安装记录")};
     if (sha256File(folder + kAddon) != payload.sha256) return {false, L"写入后的文件校验失败，请重新安装"};
     if (!withLauncher) return {true, L"游戏汉化安装完成。TRON.exe 不是 Killer App Mod 1.1b 的版本，启动器保持原样"};
@@ -225,7 +285,8 @@ Result uninstall(const wstring& game, const Payload& payload) {
     const wstring folder = game + kFolder;
     const Launcher l = launcher(game);
     const bool addon = exists(folder + kAddon);
-    if (!addon && l != Launcher::Changed) {
+    const bool manuals[] = {help(game, payload, 0) == Help::Ours, help(game, payload, 1) == Help::Ours};
+    if (!addon && l != Launcher::Changed && !manuals[0] && !manuals[1]) {
         DeleteFileW((folder + kRecord).c_str());
         return {true, L"没有安装汉化"};
     }
@@ -236,6 +297,13 @@ Result uninstall(const wstring& game, const Payload& payload) {
         if (now != payload.sha256 && now != readRecord(folder + kRecord))
             return {false, L"Tron2_zh-CN.rez 的内容在安装后被改过，没有删除"};
     }
+    bool kept = true;
+    for (int i = 0; i < 2; ++i) {
+        if (!manuals[i]) continue;
+        const wstring original = game + kManuals[i].kept;
+        if (sha256File(original) != kManuals[i].original) kept = false;  // rather the Chinese file than none
+        else if (!replace(original, game + kManuals[i].name)) return {false, reason(L"无法还原帮助手册，请先关闭帮助窗口")};
+    }
     if (l == Launcher::Changed && !renameImport(game, kNameNew, kNameOld, kLauncherOld)) return {false, reason(L"无法还原 TRON.exe，请确认启动器已经退出")};
     // A TRON.exe that is not ours and not the original may still name the library, so it stays then.
     const string library = sha256File(game + kLibrary);
@@ -244,6 +312,7 @@ Result uninstall(const wstring& game, const Payload& payload) {
     if (addon && !DeleteFileW((folder + kAddon).c_str())) return {false, reason(L"无法删除插件文件，请确认游戏已经退出")};
     DeleteFileW((folder + kRecord).c_str());
     DeleteFileW((folder + kStaged).c_str());
+    if (!kept) return {true, L"汉化已卸载。没有找到英文帮助手册的备份，中文手册留在原处，可以用 Steam 验证文件来还原"};
     return {true, L"汉化已卸载"};
 }
 
