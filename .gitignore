@@ -1,0 +1,65 @@
+/tools/__pycache__/
+# Local original-game inputs and derived proprietary data (root-scoped)
+/original/
+/original_game/
+/game_original/
+/game-files/
+/game_files/
+/extracted/
+/unpacked/
+/decompiled/
+
+# Generated output and scratch data
+/build/
+/dist/
+/out/
+/work/
+/_work/
+/scratch/
+/tmp/
+/temp/
+.cache/
+.cache-*/
+
+# Machine-specific configuration, never shared engineering specifications
+*.local
+*.local.*
+config.local.*
+settings.local.*
+
+# Language/compiler caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+node_modules/
+.vs/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+*.obj
+*.o
+*.ilk
+*.exp
+*.suo
+*.user
+
+# Editor and OS metadata
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local diagnostic output
+/logs/
+/crash-dumps/
+
+# Shared AGENTS.md, standards, examples and synthetic binary/archive fixtures
+# remain trackable. Inspect staged/release contents; extensions do not prove origin.
+

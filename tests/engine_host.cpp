@@ -1,0 +1,286 @@
+// Offline test: maps the game executable without running its entry point,
+// loads the string-table DLL next to it and drives the engine's own text code.
+// usage: engine_host GAME_EXE CRES_DLL FONT_FFB OUT_TXT [CSHELL_DLL]
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winternl.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+static int g_failures;
+#define CHECK(x) do { if (!(x)) { ++g_failures; printf("FAIL line %d: %s\n", __LINE__, #x); } } while (0)
+
+static std::vector<uint8_t> readFile(const char* name) {
+    FILE* f = nullptr;
+    std::vector<uint8_t> d;
+    if (fopen_s(&f, name, "rb") || !f) { printf("cannot open %s\n", name); exit(2); }
+    fseek(f, 0, SEEK_END); d.resize(ftell(f)); rewind(f);
+    size_t got = fread(d.data(), 1, d.size(), f); fclose(f);
+    if (got != d.size()) exit(2);
+    return d;
+}
+
+static int __cdecl missing() { printf("call to an unavailable function\n"); ExitProcess(3); }
+
+static uint8_t* mapImage(const char* name) {
+    auto d = readFile(name);
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(d.data() + reinterpret_cast<IMAGE_DOS_HEADER*>(d.data())->e_lfanew);
+    auto base = reinterpret_cast<uint8_t*>(nt->OptionalHeader.ImageBase);  // set aside by the parent process
+    memcpy(base, d.data(), nt->OptionalHeader.SizeOfHeaders);
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i)
+        memcpy(base + sec[i].VirtualAddress, d.data() + sec[i].PointerToRawData,
+               min(sec[i].SizeOfRawData, sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData));
+    auto imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + nt->OptionalHeader.DataDirectory[1].VirtualAddress);
+    for (; imp->Name; ++imp) {
+        const char* dll = reinterpret_cast<char*>(base + imp->Name);
+        HMODULE m = nullptr;
+        for (const char* ok : {"kernel32.dll", "user32.dll", "msvcrt.dll", "msvcp60.dll"})
+            if (!_stricmp(dll, ok)) m = LoadLibraryA(dll);
+        auto names = reinterpret_cast<IMAGE_THUNK_DATA*>(base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
+        auto slots = reinterpret_cast<void**>(base + imp->FirstThunk);
+        for (int i = 0; names[i].u1.AddressOfData; ++i) {
+            void* p = nullptr;
+            if (m && !IMAGE_SNAP_BY_ORDINAL(names[i].u1.Ordinal))
+                p = reinterpret_cast<void*>(GetProcAddress(m, reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + names[i].u1.AddressOfData)->Name));
+            slots[i] = p ? p : reinterpret_cast<void*>(missing);
+        }
+    }
+    return base;
+}
+
+static void** importSlot(uint8_t* base, const char* wanted) {
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    auto imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + nt->OptionalHeader.DataDirectory[1].VirtualAddress);
+    for (; imp->Name; ++imp) {
+        if (!imp->OriginalFirstThunk) continue;
+        auto names = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->OriginalFirstThunk);
+        for (int i = 0; names[i].u1.AddressOfData; ++i)
+            if (!IMAGE_SNAP_BY_ORDINAL(names[i].u1.Ordinal) &&
+                !strcmp(reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + names[i].u1.AddressOfData)->Name, wanted))
+                return reinterpret_cast<void**>(base + imp->FirstThunk) + i;
+    }
+    return nullptr;
+}
+
+// ------------------------------------------------ engine interface stand-ins
+
+struct Vertex { float x, y, z; uint32_t color; float u, v; };
+struct Quad { Vertex v[4]; };
+struct Fake { void** table; };
+
+static int __fastcall setXYWH(void*, int, Quad* q, float x, float y, float w, float h) {
+    q->v[0].x = x; q->v[0].y = y; q->v[1].x = x + w; q->v[1].y = y;
+    q->v[2].x = x + w; q->v[2].y = y + h; q->v[3].x = x; q->v[3].y = y + h; return 0;
+}
+static int __fastcall setUV(void*, int, Quad* q, uintptr_t texture, float u, float v, float w, float h) {
+    q->v[0].u = u; q->v[0].v = v; q->v[1].u = w; q->v[1].v = h; q->v[2].z = static_cast<float>(texture); return 0;
+}
+static int __fastcall clearUV(void*, int, Quad* q, float, float, float, float) { q->v[1].u = 0; return 0; }
+static int __fastcall setColor(void*, int, Quad* q, uint32_t c, uint32_t, uint32_t, uint32_t) { q->v[0].color = c; return 0; }
+static std::vector<std::string> g_textureNames;
+static int __fastcall findTexture(void*, int, uintptr_t* handle, const char* name) {
+    g_textureNames.push_back(name); *handle = g_textureNames.size(); return 0;
+}
+static void* g_genTable[128];
+static void* g_drawTable[128];
+static void* g_texTable[128];
+
+struct Stream;
+struct StreamTable { void* a; void* b; int(__fastcall* read)(Stream*, int, void*, uint32_t); void* c[3]; int(__fastcall* pos)(Stream*, int, uint32_t*); };
+struct Stream { StreamTable* table; std::vector<uint8_t> data; size_t at; int missing; };
+static int __fastcall streamRead(Stream* s, int, void* p, uint32_t n) {
+    if (s->at + n > s->data.size()) { ++s->missing; return 1; }  // the engine asks for one byte more than its own fonts have
+    memcpy(p, &s->data[s->at], n); s->at += n; return 0;
+}
+static int __fastcall streamPos(Stream* s, int, uint32_t* p) { *p = static_cast<uint32_t>(s->at); return 0; }
+
+struct WideString { uint16_t *begin, *end, *limit; };
+struct Text {
+    std::vector<uint16_t> wide; WideString s;
+    explicit Text(const std::string& t) {
+        for (unsigned char c : t) wide.push_back(c);
+        wide.push_back(0);
+        s = {wide.data(), wide.data() + wide.size() - 1, wide.data() + wide.size()};
+    }
+};
+
+template <class R, class... A> static R method(void* self, int slot, A... a) {
+    return reinterpret_cast<R(__fastcall*)(void*, int, A...)>((*static_cast<void***>(self))[slot])(self, 0, a...);
+}
+template <class T> static T& field(void* p, int o) { return *reinterpret_cast<T*>(static_cast<uint8_t*>(p) + o); }
+
+static std::string gb(const wchar_t* w) {
+    char b[4096]; int n = WideCharToMultiByte(936, 0, w, -1, b, sizeof b, nullptr, nullptr); return std::string(b, n - 1);
+}
+
+static uint8_t* g_base;
+static std::vector<int> lineEnds(void* poly) {
+    std::vector<int> r;
+    int* head = field<int*>(poly, 0x8C);
+    for (int* n = reinterpret_cast<int*>(head[0]); n != head; n = reinterpret_cast<int*>(n[0])) r.push_back(n[2]);
+    return r;
+}
+static void* makeText(void* font, const std::string& s, int wrap, int height) {
+    Text t(s);
+    uint8_t factory[8] = {0, 0, 0, 0, 1};
+    // font, text, x, y, alignment
+    void* poly = reinterpret_cast<void*(__fastcall*)(void*, int, void*, WideString*, float, float, int)>(0x55DEF0)(factory, 0, font, &t.s, 0.f, 0.f, 0);
+    method<int>(poly, 0xAC / 4, wrap);
+    field<int>(poly, 0x7C) = height; field<int>(poly, 0x80) = height;
+    method<int>(poly, 0x94 / 4); method<int>(poly, 0x88 / 4);
+    return poly;
+}
+static size_t length(void* poly) { return field<uint16_t*>(poly, 0x18) - field<uint16_t*>(poly, 0x14); }
+
+// Starts this program again with the game's address range already reserved.
+static int relaunch(const char* game) {
+    auto d = readFile(game);
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(d.data() + reinterpret_cast<IMAGE_DOS_HEADER*>(d.data())->e_lfanew);
+    SetEnvironmentVariableA("ENGINE_HOST_CHILD", "1");
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        STARTUPINFOA si{sizeof si};
+        PROCESS_INFORMATION pi;
+        std::string command = GetCommandLineA();
+        if (!CreateProcessA(nullptr, &command[0], nullptr, nullptr, TRUE, CREATE_SUSPENDED, nullptr, nullptr, &si, &pi)) return 2;
+        if (!VirtualAllocEx(pi.hProcess, reinterpret_cast<void*>(nt->OptionalHeader.ImageBase), nt->OptionalHeader.SizeOfImage,
+                            MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)) {
+            TerminateProcess(pi.hProcess, 4);
+            continue;
+        }
+        ResumeThread(pi.hThread);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD code = 2;
+        GetExitCodeProcess(pi.hProcess, &code);
+        return static_cast<int>(code);
+    }
+    printf("address range is taken\n");
+    return 4;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 5) return 2;
+    if (!GetEnvironmentVariableA("ENGINE_HOST_CHILD", nullptr, 0)) return relaunch(argv[1]);
+    SetConsoleOutputCP(65001);
+    g_base = mapImage(argv[1]);
+    void* host = nullptr;
+    auto peb = reinterpret_cast<uint8_t*>(__readfsdword(0x30));
+    host = field<void*>(peb, 8);
+    field<void*>(peb, 8) = g_base;  // GetModuleHandle(NULL) now names the game
+    HMODULE shell = argc > 5 ? LoadLibraryA(argv[5]) : nullptr;
+    HMODULE cres = LoadLibraryA(argv[2]);
+    if (!cres) { printf("cres did not load: %lu\n", GetLastError()); return 2; }
+    printf("state: %s\n", reinterpret_cast<const char*(*)()>(GetProcAddress(cres, "LocalizationState"))());
+
+    // --- strings through the game's own import slots
+    for (uint8_t* module : {g_base, reinterpret_cast<uint8_t*>(shell)}) {
+        if (!module) continue;
+        auto load = importSlot(module, "LoadStringA"); auto format = importSlot(module, "FormatMessageA");
+        CHECK(load && format);
+        if (!load || !format) continue;
+        auto LoadA = *reinterpret_cast<int(WINAPI**)(HINSTANCE, UINT, LPSTR, int)>(load);
+        auto FormatA = *reinterpret_cast<DWORD(WINAPI**)(DWORD, LPCVOID, DWORD, DWORD, LPSTR, DWORD, va_list*)>(format);
+        CHECK(reinterpret_cast<void*>(LoadA) != GetProcAddress(GetModuleHandleA("user32.dll"), "LoadStringA"));
+        char b[1024];
+        for (UINT id = 1, seen = 0; id < 65535 && seen < 20000; ++id) {
+            const wchar_t* w = nullptr;
+            int n = LoadStringW(cres, id, reinterpret_cast<LPWSTR>(&w), 0);
+            if (n <= 0) continue;
+            ++seen;
+            BOOL lost = FALSE;
+            WideCharToMultiByte(936, WC_NO_BEST_FIT_CHARS, w, n, nullptr, 0, nullptr, &lost);
+            if (lost) continue;  // Latin-1 leftovers
+            std::string want = gb(std::wstring(w, n).c_str());
+            char big[8192];
+            int k = LoadA(cres, id, big, sizeof big);
+            if (k != static_cast<int>(want.size()) || memcmp(big, want.data(), k)) { ++g_failures; printf("FAIL string %u\n", id); }
+        }
+        std::string f = gb(L"拾取%1!s!，数量%2!d!%%"), name = gb(L"数据盘");
+        DWORD args[] = {reinterpret_cast<DWORD>(name.c_str()), 42};
+        DWORD k = FormatA(FORMAT_MESSAGE_FROM_STRING | FORMAT_MESSAGE_ARGUMENT_ARRAY, f.c_str(), 0, 0, b, sizeof b, reinterpret_cast<va_list*>(args));
+        CHECK(std::string(b, k) == gb(L"拾取数据盘，数量42%"));
+        char* p = nullptr; va_list v = reinterpret_cast<va_list>(args);
+        k = FormatA(FORMAT_MESSAGE_FROM_STRING | FORMAT_MESSAGE_ALLOCATE_BUFFER, f.c_str(), 0, 0, reinterpret_cast<char*>(&p), 0x500, &v);
+        CHECK(p && std::string(p, k) == gb(L"拾取数据盘，数量42%"));
+        LocalFree(p);
+        k = FormatA(FORMAT_MESSAGE_FROM_STRING | FORMAT_MESSAGE_ARGUMENT_ARRAY, f.c_str(), 0, 0, b, 4, reinterpret_cast<va_list*>(args));
+        CHECK(k == 2);  // never half a character
+    }
+
+    // --- font
+    for (auto t : {g_genTable, g_drawTable, g_texTable}) for (int i = 0; i < 128; ++i) t[i] = reinterpret_cast<void*>(missing);
+    static Fake gen{g_genTable}, draw{g_drawTable}, tex{g_texTable};
+    g_drawTable[0xBC / 4] = reinterpret_cast<void*>(setXYWH);
+    g_genTable[0xCC / 4] = reinterpret_cast<void*>(setUV);
+    g_genTable[0xD0 / 4] = reinterpret_cast<void*>(clearUV);
+    g_genTable[0x100 / 4] = reinterpret_cast<void*>(setColor);
+    g_texTable[2] = reinterpret_cast<void*>(findTexture);
+    *reinterpret_cast<void**>(0x5E9A60) = &tex;
+    *reinterpret_cast<void**>(0x5E9A94) = &draw;
+    *reinterpret_cast<void**>(0x5E97DC) = &gen;
+    static uint8_t font[0x2000];
+    field<uint32_t>(font, 0) = 0x58DC88;
+    StreamTable st{}; st.read = streamRead; st.pos = streamPos;
+    Stream stream{&st, readFile(argv[3]), 0, 0};
+    CHECK((method<int>(font, 0x40 / 4, &stream) & 0xFF) == 1);
+    CHECK(stream.at == stream.data.size() && stream.missing == 1);
+    printf("font: height %d, %zu textures, first %s\n", method<int>(font, 0x10 / 4) & 0xFFFF, g_textureNames.size(), g_textureNames[0].c_str());
+
+    // --- text objects
+    const int h = method<int>(font, 0x10 / 4) & 0xFFFF;
+    void* p = makeText(font, "Hello world", 0, h);
+    CHECK(length(p) == 11);
+    p = makeText(font, gb(L"中文<color 255 0 0>红色</color>abc"), 0, h);
+    printf("tagged length %zu\n", length(p));
+    CHECK(field<uint16_t*>(p, 0x14)[0] == 0xD6D0);
+    Text w(gb(L"中文abc"));
+    int width = method<int>(font, 0x38 / 4, &w.s);
+    CHECK(width > 2 * h - 8);
+
+    struct Case { const wchar_t* text; int wrap, height; } cases[] = {
+        {L"欢迎来到ENCOM的数字世界，杰特·布拉德利。请立刻前往“存档终端”，下载权限（6级）；然后关闭防火墙！", 300, 25},
+        {L"The quick brown fox jumps over the lazy dog near the I/O tower.", 300, 25},
+        {L"中文与English混排时，长单词supercalifragilistic不能从中间断开，标点也不能放在行首。\n第二段：Ma3a已上线。", 260, 20},
+        {L"<color 255 200 0>警告：</color>检测到<color 255 0 0>感染程序</color>，请使用磁盘原语清除它们，恢复系统。", 220, 25},
+    };
+    FILE* out = nullptr;
+    if (fopen_s(&out, argv[4], "w") || !out) return 2;
+    for (auto& t : g_textureNames) fprintf(out, "T %s\n", t.c_str());
+    for (auto& c : cases) {
+        p = makeText(font, gb(c.text), c.wrap, c.height);
+        method<int>(p, 0x84 / 4); method<int>(p, 0x90 / 4, 0, -1);
+        size_t n = length(p);
+        auto text = field<uint16_t*>(p, 0x14);
+        auto q = field<Quad*>(p, 4);
+        auto ends = lineEnds(p);
+        fprintf(out, "S %d %d\n", c.wrap, c.height);
+        float right = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (text[i] <= ' ') continue;
+            right = max(right, q[i].v[1].x);
+            fprintf(out, "Q %g %g %g %g %g %g %g %g %g %08x\n", q[i].v[0].x, q[i].v[0].y, q[i].v[2].x, q[i].v[2].y,
+                    q[i].v[2].z, q[i].v[0].u, q[i].v[0].v, q[i].v[1].u, q[i].v[1].v, q[i].v[0].color);
+        }
+        printf("wrap %d: %zu chars, %zu lines, right edge %.0f\n", c.wrap, n, ends.size(), right);
+        CHECK(right <= c.wrap);
+        CHECK(ends.size() > 1);
+        const uint16_t bad[] = {0xA3AC, 0xA1A3, 0xA3A1, 0xA3BB, 0xA3A9, 0xA1B1, 0};
+        for (int e : ends)
+            if (e + 1 < static_cast<int>(n)) for (int i = 0; bad[i]; ++i) CHECK(text[e + 1] != bad[i]);
+        for (size_t i = 0; i + 1 < n && c.text[0] == L'中'; ++i)
+            for (int e : ends) if (static_cast<int>(i) == e) CHECK(!(isalpha(min(text[i], 255)) && text[i] < 256 && text[i + 1] < 256 && isalpha(text[i + 1])));
+    }
+    fclose(out);
+    // Long text is cut at 1022 characters by the engine; it must not crash.
+    p = makeText(font, std::string(500, 'a') + gb(std::wstring(900, L'字').c_str()), 400, h);
+    printf("long text keeps %zu characters\n", length(p));
+    CHECK(length(p) == 1023);
+    field<void*>(peb, 8) = host;
+    printf(g_failures ? "%d FAILED\n" : "all checks passed\n", g_failures);
+    fflush(stdout);
+    TerminateProcess(GetCurrentProcess(), g_failures ? 1 : 0);
+}
