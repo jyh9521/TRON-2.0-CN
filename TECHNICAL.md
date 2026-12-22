@@ -125,6 +125,13 @@
 
 启动器部分只认补丁附带的 `TRON.exe`。改动和还原都先写成新文件，核对 SHA-256 后再替换。帮助手册只替换内容认识的文件，英文原件改名保留，卸载时换回。
 
+安装程序还去掉游戏的管理员权限要求：
+
+- `TronLauncher.exe` 偏移 `0x1FF4` 处的清单值 `"requireAdministrator"` 改为 `"asInvoker"`，用空格补足长度。
+- 对每个已登录的用户，从 `AppCompatFlags\Layers` 里 `TRON.exe` 和 `Lithtech.exe` 的值中去掉 `RUNASADMIN` 和 `WINXP*`，其余标记保留。`WINXPSP2` 单独存在时也会要求提权，加 `RUNASINVOKER` 不能抵消。去掉的内容记在 `Tron2_zh-CN.rights`，卸载时写回。
+
+两个程序都没有清单，普通权限下写 `HKEY_LOCAL_MACHINE` 时，由系统转存到当前用户的 `VirtualStore`，读取时合并。
+
 ## 离线测试
 
 `tests/engine_host.cpp` 把游戏程序映射到原地址但不执行入口，加载 `CRES.DLL` 后直接调用引擎的字体和文本对象，检查字符合成、颜色标签、换行、禁则、宽度和字符串读取，并把全部字幕按三种缩放排版一遍。另外检查清空后的文本对象，并用客户端自己的代码试排目标面板，确认各项互不重叠、标题在标题栏以内。

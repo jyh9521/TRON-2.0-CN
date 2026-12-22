@@ -1,5 +1,6 @@
 // Installing, updating and removing the add-on. No window code here, so tests can drive it.
 #pragma once
+#include <windows.h>
 #include <string>
 #include <vector>
 
@@ -19,7 +20,7 @@ enum class State {
     WrongMod,      // Lithtech.exe is not the one from Killer App Mod 1.1b
     Ready,         // nothing installed yet
     Installed,     // this version is installed
-    Incomplete,    // this version, but the launcher or a help file is missing or was undone, for example by a file check in Steam
+    Incomplete,    // this version, but a part is missing or was undone, for example by a file check in Steam
     OtherVersion,  // another version that this installer wrote
     Foreign,       // a file with our name that the installer did not write, or that was changed later
 };
@@ -32,6 +33,8 @@ enum class Launcher {
     Other,     // anything else; never touched
 };
 
+void useUsers(HKEY users);  // for tests: another place than HKEY_USERS
+bool asksForAdministrator(const std::wstring& game);
 std::string sha256File(const std::wstring& path);  // empty when unreadable
 Launcher launcher(const std::wstring& game);
 State inspect(const std::wstring& game, const Payload& payload);

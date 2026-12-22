@@ -25,6 +25,20 @@ const size_t kNameAt = 0x12e70;
 const char kNameOld[] = "WINMM", kNameNew[] = "TRONC";
 const char kLauncherOld[] = "803cb895837395517e3aecfa19939669c5f0c0d2188d9371b6a91cfcbbdf61eb";
 const char kLauncherNew[] = "aba244b56a06ea31ffa9dcc7aacc5ba8c6011bda8b11aad2e479076c7f6646dd";
+// The program that Steam starts asks for administrator rights in its manifest. The game does not need them,
+// and Steam, running without them, could not show its overlay or take screenshots.
+const wchar_t kStarter[] = L"\\TronLauncher.exe";
+const wchar_t kStarterStaged[] = L"\\TronLauncher.exe.new";
+const size_t kLevelAt = 0x1ff4;
+const char kLevelOld[] = "\"requireAdministrator\"", kLevelNew[] = "\"asInvoker\"           ";
+const char kStarterOld[] = "e62a52aa11336d4b9f20b8b9332f04f78c4b82de8ecb5475dcdda5c7051a5ce5";
+const char kStarterNew[] = "469e891c8eaf0a193aac5c2fc555728a60ec633e86565df90ffcc887f1f44f05";
+// Killer App Mod marks these programs, for the user who installs it, to run as administrator and in the
+// Windows XP mode, which asks for the same rights. What was taken away is noted here for the removal.
+const wchar_t* const kMarked[] = {L"TRON.exe", L"Lithtech.exe"};
+const wchar_t kLayers[] = L"\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers";
+const wchar_t kRights[] = L"Tron2_zh-CN.rights";
+HKEY g_users = HKEY_USERS;
 // The English help files stay beside the Chinese ones under another name.
 struct Manual { const wchar_t* name; const wchar_t* kept; const char* original; };
 const Manual kManuals[2] = {
@@ -114,27 +128,137 @@ bool replace(const wstring& from, const wstring& to) {
     return MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
 }
 
-// Writes TRON.exe with the other import name and checks the result before it takes the place of the old file.
-bool renameImport(const wstring& game, const char* from, const char* to, const char* expected) {
-    HANDLE f = CreateFileW((game + kLauncher).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+// Writes the program with other bytes at one place and checks the result before it takes the place of the old file.
+bool patch(const wstring& program, const wstring& staged, size_t at, const char* from, const char* to, const char* expected) {
+    const size_t size = strlen(from);
+    HANDLE f = CreateFileW(program.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
     std::vector<char> d(GetFileSize(f, nullptr));
     DWORD n = 0;
     const bool read = ReadFile(f, d.data(), static_cast<DWORD>(d.size()), &n, nullptr) && n == d.size();
     CloseHandle(f);
-    if (!read || d.size() < kNameAt + 5 || memcmp(&d[kNameAt], from, 5)) { SetLastError(ERROR_INVALID_DATA); return false; }
-    memcpy(&d[kNameAt], to, 5);
-    const wstring staged = game + kLauncherStaged;
+    if (!read || d.size() < at + size || memcmp(&d[at], from, size)) { SetLastError(ERROR_INVALID_DATA); return false; }
+    memcpy(&d[at], to, size);
     if (!writeAll(staged, d.data(), d.size())) return false;
     bool ok = sha256File(staged) == expected;
     if (!ok) SetLastError(ERROR_INVALID_DATA);
-    ok = ok && replace(staged, game + kLauncher);
+    ok = ok && replace(staged, program);
     if (!ok) {
         const DWORD e = GetLastError();
         DeleteFileW(staged.c_str());
         SetLastError(e);
     }
     return ok;
+}
+
+bool renameImport(const wstring& game, const char* from, const char* to, const char* expected) {
+    return patch(game + kLauncher, game + kLauncherStaged, kNameAt, from, to, expected);
+}
+
+wstring registry(HKEY root, const wchar_t* key, const wchar_t* value) {
+    wchar_t b[MAX_PATH * 2];
+    DWORD size = sizeof b;
+    if (RegGetValueW(root, key, value, RRF_RT_REG_SZ, nullptr, b, &size)) return {};
+    return b;
+}
+
+struct Mark { wstring user, program, flags; };
+
+// Splits the flags of a program into those that ask for administrator rights and the others.
+void sortFlags(const wstring& flags, wstring& raising, wstring& others) {
+    for (size_t at = 0; at < flags.size();) {
+        size_t end = flags.find(L' ', at);
+        if (end == wstring::npos) end = flags.size();
+        const wstring flag = flags.substr(at, end - at);
+        at = end + 1;
+        if (flag.empty() || flag == L"~") continue;
+        wstring& to = !_wcsicmp(flag.c_str(), L"RUNASADMIN") || !_wcsnicmp(flag.c_str(), L"WINXP", 5) ? raising : others;
+        to += (to.empty() ? L"" : L" ") + flag;
+    }
+}
+
+bool setFlags(const Mark& m, const wstring& game, const wstring& flags) {
+    HKEY k;
+    LSTATUS e = RegOpenKeyExW(g_users, (m.user + kLayers).c_str(), 0, KEY_SET_VALUE, &k);
+    if (e) { SetLastError(e); return false; }
+    const wstring name = game + L"\\" + m.program, value = L"~ " + flags;
+    e = flags.empty() ? RegDeleteValueW(k, name.c_str())
+                      : RegSetValueExW(k, name.c_str(), 0, REG_SZ, reinterpret_cast<const BYTE*>(value.c_str()), static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(k);
+    SetLastError(e);
+    return !e;
+}
+
+// The flags of the game's programs for every user who is signed in; the installer may run as another one.
+std::vector<Mark> marks(const wstring& game) {
+    std::vector<Mark> all;
+    wchar_t user[256];
+    for (DWORD i = 0, n = 256; !RegEnumKeyExW(g_users, i, user, &n, nullptr, nullptr, nullptr, nullptr); ++i, n = 256)
+        for (const wchar_t* program : kMarked) {
+            const wstring flags = registry(g_users, (wstring(user) + kLayers).c_str(), (game + L"\\" + program).c_str());
+            if (!flags.empty()) all.push_back({user, program, flags});
+        }
+    return all;
+}
+
+// One line for each program: user, name and the flags taken away, separated by tabs. All of it is ASCII.
+std::vector<Mark> readRights(const wstring& path) {
+    std::vector<Mark> all;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return all;
+    string s(GetFileSize(f, nullptr), 0);
+    DWORD n = 0;
+    ReadFile(f, &s[0], static_cast<DWORD>(s.size()), &n, nullptr);
+    CloseHandle(f);
+    for (size_t at = 0, end; (end = s.find('\n', at)) != string::npos; at = end + 1) {
+        const string line = s.substr(at, end - at);
+        const size_t a = line.find('\t'), b = a == string::npos ? a : line.find('\t', a + 1);
+        if (b == string::npos) continue;
+        const wstring w(line.begin(), line.end());
+        all.push_back({w.substr(0, a), w.substr(a + 1, b - a - 1), w.substr(b + 1)});
+    }
+    return all;
+}
+
+// Notes the flags first, then takes them away.
+bool dropRights(const wstring& game) {
+    const wstring path = game + kFolder + kRights;
+    std::vector<Mark> noted = readRights(path), found;
+    for (Mark& m : marks(game)) {
+        wstring raising, others;
+        sortFlags(m.flags, raising, others);
+        if (raising.empty()) continue;
+        found.push_back({m.user, m.program, others});
+        size_t i = 0;
+        while (i < noted.size() && (noted[i].user != m.user || noted[i].program != m.program)) ++i;
+        if (i == noted.size()) noted.push_back({m.user, m.program, raising});
+        else noted[i].flags = raising;
+    }
+    if (!found.empty()) {
+        string s;
+        for (const Mark& m : noted)
+            for (const wchar_t c : m.user + L"\t" + m.program + L"\t" + m.flags + L"\n") s += static_cast<char>(c);
+        if (!writeAll(path, s.data(), s.size())) return false;
+        for (const Mark& m : found)
+            if (!setFlags(m, game, m.flags)) return false;
+    }
+    return sha256File(game + kStarter) != kStarterOld ||
+           patch(game + kStarter, game + kStarterStaged, kLevelAt, kLevelOld, kLevelNew, kStarterNew);
+}
+
+bool restoreRights(const wstring& game) {
+    const wstring path = game + kFolder + kRights;
+    if (sha256File(game + kStarter) == kStarterNew && !patch(game + kStarter, game + kStarterStaged, kLevelAt, kLevelNew, kLevelOld, kStarterOld)) return false;
+    const std::vector<Mark> now = marks(game);
+    for (const Mark& m : readRights(path)) {
+        wstring raising, others;
+        for (const Mark& n : now)
+            if (n.user == m.user && n.program == m.program) sortFlags(n.flags, raising, others);
+        // A user who is not signed in now keeps the settings without the flags.
+        if (raising.empty()) setFlags(m, game, m.flags + (others.empty() ? L"" : L" ") + others);
+    }
+    DeleteFileW(path.c_str());
+    return true;
 }
 
 enum class Help { Original, Ours, Missing, Other };
@@ -162,14 +286,18 @@ bool replaceHelp(const wstring& game, const Payload& payload, int i, const wstri
     return false;
 }
 
-wstring registry(HKEY root, const wchar_t* key, const wchar_t* value) {
-    wchar_t b[MAX_PATH * 2];
-    DWORD size = sizeof b;
-    if (RegGetValueW(root, key, value, RRF_RT_REG_SZ, nullptr, b, &size)) return {};
-    return b;
-}
-
 }  // namespace
+
+void useUsers(HKEY users) { g_users = users; }
+
+bool asksForAdministrator(const wstring& game) {
+    for (const Mark& m : marks(game)) {
+        wstring raising, others;
+        sortFlags(m.flags, raising, others);
+        if (!raising.empty()) return true;
+    }
+    return sha256File(game + kStarter) == kStarterOld;
+}
 
 string sha256File(const wstring& path) {
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
@@ -222,7 +350,7 @@ State inspect(const wstring& game, const Payload& payload) {
                 const Help h = help(game, payload, i);
                 whole = whole && (h == Help::Missing || h == Help::Other || (h == Help::Ours && sha256File(game + kManuals[i].name) == payload.manualSha256[i]));
             }
-            return whole ? State::Installed : State::Incomplete;
+            return whole && !asksForAdministrator(game) ? State::Installed : State::Incomplete;
         }
         return !now.empty() && now == readRecord(folder + kRecord) ? State::OtherVersion : State::Foreign;
     }
@@ -236,7 +364,7 @@ wstring describe(State state) {
     case State::WrongMod: return L"Lithtech.exe 不是 Killer App Mod 1.1b 的版本，请先安装 Killer App Mod 1.1b";
     case State::Ready: return L"可以安装";
     case State::Installed: return L"已安装这个版本";
-    case State::Incomplete: return L"启动器或帮助手册的汉化缺失，点“修复”补上";
+    case State::Incomplete: return L"有部分内容缺失或已被还原，点“修复”补上";
     case State::OtherVersion: return L"已安装其他版本，点“安装”更新";
     case State::Foreign: return L"Custom\\Mods\\Retail 里已有内容不明的 Tron2_zh-CN.rez，请先把它移走";
     }
@@ -277,6 +405,7 @@ Result install(const wstring& game, const Payload& payload) {
     for (int i = 0; i < 2; ++i) record += (sha256File(game + kManuals[i].name) == payload.manualSha256[i] ? payload.manualSha256[i] : "-") + "\n";
     if (!writeAll(folder + kRecord, record.data(), record.size())) return {false, reason(L"无法写入安装记录")};
     if (sha256File(folder + kAddon) != payload.sha256) return {false, L"写入后的文件校验失败，请重新安装"};
+    if (!dropRights(game)) return {true, reason(L"汉化安装完成，但没能去掉游戏的管理员权限要求，Steam 的截图和游戏内界面可能不可用")};
     if (!withLauncher) return {true, L"游戏汉化安装完成。TRON.exe 不是 Killer App Mod 1.1b 的版本，启动器保持原样"};
     return {true, L"安装完成，请从启动器开始游戏"};
 }
@@ -286,7 +415,8 @@ Result uninstall(const wstring& game, const Payload& payload) {
     const Launcher l = launcher(game);
     const bool addon = exists(folder + kAddon);
     const bool manuals[] = {help(game, payload, 0) == Help::Ours, help(game, payload, 1) == Help::Ours};
-    if (!addon && l != Launcher::Changed && !manuals[0] && !manuals[1]) {
+    const bool rights = exists(folder + kRights) || sha256File(game + kStarter) == kStarterNew;
+    if (!addon && l != Launcher::Changed && !manuals[0] && !manuals[1] && !rights) {
         DeleteFileW((folder + kRecord).c_str());
         return {true, L"没有安装汉化"};
     }
@@ -297,6 +427,7 @@ Result uninstall(const wstring& game, const Payload& payload) {
         if (now != payload.sha256 && now != readRecord(folder + kRecord))
             return {false, L"Tron2_zh-CN.rez 的内容在安装后被改过，没有删除"};
     }
+    if (!restoreRights(game)) return {false, reason(L"无法还原 TronLauncher.exe，请确认游戏已经退出")};
     bool kept = true;
     for (int i = 0; i < 2; ++i) {
         if (!manuals[i]) continue;

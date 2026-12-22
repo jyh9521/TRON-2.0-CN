@@ -1,5 +1,5 @@
 // Drives the installer's file operations on a disposable folder.
-// usage: installer_test FOLDER LITHTECH_EXE TRON_EXE PAYLOAD_CAB PAYLOAD_TXT TRON_CHM EXPANSION_CHM
+// usage: installer_test FOLDER LITHTECH_EXE TRON_EXE PAYLOAD_CAB PAYLOAD_TXT TRON_CHM EXPANSION_CHM STARTER_EXE
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <cstdio>
@@ -26,7 +26,12 @@ static void write(const std::wstring& p, const std::string& s) {
 static bool there(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc < 8) return 2;
+    if (argc < 9) return 2;
+    // A registry file of its own stands in for the settings of the users.
+    HKEY users = nullptr;
+    const std::wstring hive = std::wstring(argv[1]) + L"\\users.hiv";
+    if (RegLoadAppKeyW(hive.c_str(), &users, KEY_ALL_ACCESS, 0, 0)) { printf("cannot create the registry file\n"); return 2; }
+    useUsers(users);
     const std::wstring game = argv[1], retail = game + L"\\Custom\\Mods\\Retail\\", addon = retail + L"Tron2_zh-CN.rez",
                        exe = game + L"\\TRON.exe", library = game + L"\\TRONC.dll",
                        manuals[] = {game + L"\\Tron.chm", game + L"\\Multiplayer_Expansion_Patch_Help.chm"};
@@ -134,6 +139,45 @@ int wmain(int argc, wchar_t** argv) {
     const std::string other = sha256File(manuals[0]);
     CHECK(install(game, p).ok && inspect(game, p) == State::Installed && manualsAre(other, p.manualSha256[1]) && !kept(0));
     CHECK(uninstall(game, p).ok && manualsAre(other, english[1]));
+
+    // Administrator rights: taken away for every user, other settings stay, all of it comes back.
+    const std::wstring layers = L"\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers", starter = game + L"\\TronLauncher.exe";
+    const auto set = [&](const wchar_t* user, const std::wstring& name, const wchar_t* value) {
+        HKEY k = nullptr;
+        RegCreateKeyExW(users, (user + layers).c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &k, nullptr);
+        if (value) RegSetValueExW(k, name.c_str(), 0, REG_SZ, reinterpret_cast<const BYTE*>(value), static_cast<DWORD>((wcslen(value) + 1) * 2));
+        else RegDeleteValueW(k, name.c_str());
+        RegCloseKey(k);
+    };
+    const auto flags = [&](const wchar_t* user, const std::wstring& name) {
+        wchar_t b[200] = L"";
+        DWORD n = sizeof b;
+        return RegGetValueW(users, (user + layers).c_str(), name.c_str(), RRF_RT_REG_SZ, nullptr, b, &n) ? std::wstring() : std::wstring(b);
+    };
+    const std::wstring engine = game + L"\\LITHTECH.exe", server = game + L"\\TRONSrv.exe", mark = L"~ RUNASADMIN WINXPSP2";
+    set(L"S-1", exe, mark.c_str());
+    set(L"S-1", engine, L"~ RUNASADMIN WINXPSP2 HIGHDPIAWARE");
+    set(L"S-1", server, mark.c_str());
+    set(L"S-1", L"C:\\Other\\TRON.exe", mark.c_str());
+    set(L"S-2", exe, L"~ HIGHDPIAWARE");
+    CopyFileW(argv[8], starter.c_str(), FALSE);
+    const std::string starterOriginal = sha256File(starter);
+    CHECK(asksForAdministrator(game) && install(game, p).ok && !asksForAdministrator(game) && inspect(game, p) == State::Installed);
+    CHECK(flags(L"S-1", exe).empty() && flags(L"S-1", engine) == L"~ HIGHDPIAWARE" && flags(L"S-2", exe) == L"~ HIGHDPIAWARE");
+    CHECK(flags(L"S-1", server) == mark && flags(L"S-1", L"C:\\Other\\TRON.exe") == mark);
+    CHECK(sha256File(starter) != starterOriginal && !there(starter + L".new"));
+    STARTUPINFOW si{sizeof si};
+    PROCESS_INFORMATION pi{};  // never runs: only shows that it may start without administrator rights
+    CHECK(CreateProcessW(starter.c_str(), nullptr, nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, nullptr, &si, &pi));
+    if (pi.hProcess) { TerminateProcess(pi.hProcess, 0); WaitForSingleObject(pi.hProcess, 5000); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    CopyFileW(argv[8], starter.c_str(), FALSE);  // a file check in Steam
+    set(L"S-1", exe, mark.c_str());              // Killer App Mod installed again
+    CHECK(inspect(game, p) == State::Incomplete && install(game, p).ok && inspect(game, p) == State::Installed);
+    CHECK(uninstall(game, p).ok && sha256File(starter) == starterOriginal && !there(retail + L"Tron2_zh-CN.rights"));
+    CHECK(flags(L"S-1", exe) == mark && flags(L"S-1", engine) == L"~ RUNASADMIN WINXPSP2 HIGHDPIAWARE" && flags(L"S-2", exe) == L"~ HIGHDPIAWARE");
+    write(starter, "another program");
+    CHECK(install(game, p).ok && inspect(game, p) == State::Installed && uninstall(game, p).ok && read(starter).size() == 15);
+    RegCloseKey(users);
 
     printf(g_failures ? "%d FAILED\n" : "all checks passed\n", g_failures);
     return g_failures ? 1 : 0;
