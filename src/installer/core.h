@@ -6,7 +6,8 @@
 struct Payload {
     std::string version;
     std::string sha256;               // of the add-on archive
-    std::vector<unsigned char> cab;   // holds the archive
+    std::string launcherSha256;       // of the launcher library
+    std::vector<unsigned char> cab;   // holds both files
 };
 
 enum class State {
@@ -15,13 +16,21 @@ enum class State {
     WrongMod,      // Lithtech.exe is not the one from Killer App Mod 1.1b
     Ready,         // nothing installed yet
     Installed,     // this version is installed
+    Incomplete,    // this version, but the launcher part is missing or was undone, for example by a file check in Steam
     OtherVersion,  // another version that this installer wrote
     Foreign,       // a file with our name that the installer did not write, or that was changed later
 };
 
 struct Result { bool ok; std::wstring text; };
 
+enum class Launcher {
+    Original,  // TRON.exe from Killer App Mod 1.1b
+    Changed,   // the same with our library named in its import table
+    Other,     // anything else; never touched
+};
+
 std::string sha256File(const std::wstring& path);  // empty when unreadable
+Launcher launcher(const std::wstring& game);
 State inspect(const std::wstring& game, const Payload& payload);
 std::wstring describe(State state);
 Result install(const std::wstring& game, const Payload& payload);

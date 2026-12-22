@@ -1,6 +1,8 @@
 """Build the add-on archive from the local game files.
 
-usage: build.py --game GAME_DIR --mod GAMEP6.REZ --cjk-font NotoSansCJK-Regular.ttc [--code cres_code.dll]
+usage: build.py --game GAME_DIR --mod GAMEP6.REZ [--code cres_code.dll]
+
+Run fonts.py and images.py first.
 """
 import argparse
 import hashlib
@@ -12,6 +14,7 @@ from pathlib import Path
 import catalog
 import cres
 import font
+import lettering
 import rez
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -94,12 +97,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--game", type=Path, required=True)
     p.add_argument("--mod", type=Path, required=True, help="English 16:9 gamep6.REZ of Killer App Mod 1.1b")
-    p.add_argument("--cjk-font", type=Path, required=True)
     p.add_argument("--code", type=Path, default=ROOT / "build/bin/cres_code.dll")
     p.add_argument("--out", type=Path, default=ROOT / "build/addon")
     a = p.parse_args()
     game = a.game / "Game.rez"
-    for name, path in (("Game.rez", game), ("gamep6.REZ", a.mod), ("NotoSansCJK-Regular.ttc", a.cjk_font)):
+    for name, path in (("Game.rez", game), ("gamep6.REZ", a.mod)):
         verify(name, path)
     a.out.mkdir(parents=True, exist_ok=True)
     files = {}
@@ -116,7 +118,7 @@ def main():
     for name in FONT_NAMES:
         ffb = member(source, FONTS + name + ".FFB")
         textures = [member(source, FONTS + "%s_%03d.DTX" % (name, i)) for i in range(ffb[0x1114])]
-        ffb, textures = font.build(ffb, textures, str(latin), str(a.cjk_font), chars)
+        ffb, textures = font.build(ffb, textures, str(latin), str(lettering.FONT_DIR / lettering.FILES["ui"]), chars)
         if name != FONT_NAMES[0]:
             first = files[FONTS + FONT_NAMES[0] + ".FFB"]
             if ffb[0x1014:0x1115] != first[0x1014:0x1115] or font.Ffb(ffb).glyphs != font.Ffb(first).glyphs:

@@ -24,10 +24,10 @@ static std::wstring folder(HWND w) {
 static void refresh(HWND w, const wchar_t* message = nullptr) {
     const State s = inspect(folder(w), g_payload);
     SetDlgItemTextW(w, IDC_STATUS, message ? message : describe(s).c_str());
-    const bool can = s == State::Ready || s == State::Installed || s == State::OtherVersion;
+    const bool can = s == State::Ready || s == State::Installed || s == State::Incomplete || s == State::OtherVersion;
     EnableWindow(GetDlgItem(w, IDC_INSTALL), can);
-    SetDlgItemTextW(w, IDC_INSTALL, s == State::Installed ? L"修复(&I)" : s == State::OtherVersion ? L"更新(&I)" : L"安装(&I)");
-    EnableWindow(GetDlgItem(w, IDC_REMOVE), s == State::Installed || s == State::OtherVersion);
+    SetDlgItemTextW(w, IDC_INSTALL, s == State::Installed || s == State::Incomplete ? L"修复(&I)" : s == State::OtherVersion ? L"更新(&I)" : L"安装(&I)");
+    EnableWindow(GetDlgItem(w, IDC_REMOVE), s == State::Installed || s == State::Incomplete || s == State::OtherVersion);
 }
 
 static void browse(HWND w) {
@@ -94,11 +94,12 @@ static INT_PTR CALLBACK window(HWND w, UINT message, WPARAM wp, LPARAM) {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     SetDllDirectoryW(L"");
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
-    const auto info = resource(IDR_INFO);  // version, then the SHA-256 of the archive
+    const auto info = resource(IDR_INFO);  // version, then the SHA-256 of the archive and of the launcher library
     const std::string text(info.begin(), info.end());
     const size_t line = text.find('\n');
     g_payload.version = text.substr(0, line);
     g_payload.sha256 = text.substr(line + 1, 64);
+    g_payload.launcherSha256 = text.substr(line + 66, 64);
     g_payload.cab = resource(IDR_CAB);
     DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_MAIN), nullptr, window, 0);
     CoUninitialize();

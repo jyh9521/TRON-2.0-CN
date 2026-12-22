@@ -90,7 +90,7 @@ def render(font, text, width, height, base, center):
     return cell
 
 
-def build(ffb_data, texture_data, latin_file, cjk_file, chars, cjk_index=2):
+def build(ffb_data, texture_data, latin_file, cjk_file, chars):
     """Return (ffb bytes, [dtx bytes]) for the wanted Chinese characters."""
     ffb = Ffb(ffb_data)
     # Pages used by GB2312 codes; the original only has private-use ligatures there.
@@ -99,7 +99,7 @@ def build(ffb_data, texture_data, latin_file, cjk_file, chars, cjk_index=2):
     base = baseline(ffb, texture_data)
     originals = [dtx_image(t).getchannel("A") for t in texture_data]
     latin = ImageFont.truetype(latin_file, 19 * SCALE)
-    cjk = ImageFont.truetype(cjk_file, CJK_SIZE * SCALE, index=cjk_index)
+    cjk = ImageFont.truetype(cjk_file, CJK_SIZE * SCALE)
     from fontTools.ttLib import TTFont
     covered = set(TTFont(latin_file).getBestCmap())
     h = ffb.height * SCALE
@@ -110,7 +110,7 @@ def build(ffb_data, texture_data, latin_file, cjk_file, chars, cjk_index=2):
         else:
             crop = originals[tex].crop((u, v, u + w, v + ffb.height))
             cells[code] = (w, crop.resize((w * SCALE, h), Image.LANCZOS))
-    known = set(TTFont(cjk_file, fontNumber=cjk_index).getBestCmap())
+    known = set(TTFont(cjk_file).getBestCmap())
     for ch in sorted(set(chars)):
         code = gb_code(ch)
         if not code:

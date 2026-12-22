@@ -3,7 +3,7 @@
 《电子世界争霸战 2.0》（TRON 2.0，2003）PC 版的简体中文汉化，以插件形式装在社区现代化补丁 [Killer App Mod](https://tron.hirnschwund.net/) 1.1b 上。
 
 > [!NOTE]
-> 目前是 0.1.2 测试版，还没有完成游戏内检查，也没有发布下载。文本逐条对照英文自查过一遍，还没有经人复核。已完成的检查见[验收记录](docs/ACCEPTANCE.md)。
+> 目前是 0.2.0 测试版。0.1.2 已确认能进入游戏并显示中文，0.2.0 还没有完成游戏内检查，也没有发布下载。文本逐条对照英文自查过一遍，还没有经人复核。已完成的检查见[验收记录](docs/ACCEPTANCE.md)。
 
 ## 安装
 
@@ -15,29 +15,36 @@
 4. 安装 Killer App Mod 1.1b，语言选英语。它会检查 1.042，没有装过就不能继续。
 5. 从启动器进一次游戏，确认英文版正常，然后退出。
 6. 运行汉化安装程序，确认游戏目录后点“安装”。
-7. 照常从 Steam 启动，在启动器里开始游戏。
+7. 照常从 Steam 启动，在启动器里点“开始游戏”。
 
 非官方补丁必须装在 Killer App Mod 之前，装好 Killer App Mod 后不要再装它。
 
 Killer App Mod 的安装窗口如果在文件复制完后没有响应，先不要结束它。退出 Wallpaper Engine 后，安装会自行继续。
 
-汉化只在 `Custom\Mods\Retail` 里添加 `Tron2_zh-CN.rez` 和一份安装记录，不改动游戏和补丁的任何文件。卸载时再次运行安装程序，点“卸载”。
+汉化对游戏目录的改动：
+
+- `Custom\Mods\Retail` 里添加 `Tron2_zh-CN.rez` 和一份安装记录。
+- 游戏目录里添加 `TRONC.dll`，并把 `TRON.exe`（启动器）引用的一个库名改成它，共 5 个字节。
+
+卸载时再次运行安装程序，点“卸载”，`TRON.exe` 会还原成原来的内容。如果用 Steam 验证过文件，启动器会变回英文，再运行安装程序点“修复”。
 
 ## 汉化范围
 
 - 界面、字幕、任务目标、帮助文件、游戏内邮件和致谢名单
+- 启动器：按钮、页面标题、选项、说明和报错
 - 带文字的图片：片头字幕、实验室屏幕和标牌、暂停画面、读取画面、提示图标，共 65 张，见[图片清单](docs/IMAGES.md)
 
-语音保持英文。启动器、模组管理器和引擎启动失败时的报错仍是英文，其余见[已知问题](docs/KNOWN_ISSUES.md)。
+语音保持英文。模组管理器、独立服务器程序和引擎启动失败时的报错仍是英文，其余见[已知问题](docs/KNOWN_ISSUES.md)。
 
-只支持 Steam 版加 Killer App Mod 1.1b。其他版本没有测试，安装程序会拒绝不认识的 `Lithtech.exe`。
+只支持 Steam 版加 Killer App Mod 1.1b。其他版本没有测试，安装程序会拒绝不认识的 `Lithtech.exe`；`TRON.exe` 不认识时只汉化游戏，不动启动器。
 
 ## 做法
 
-- 原版引擎按单字节处理文本，也只在空格处换行。这里用一个替换用的 `CRES.DLL` 承载译文，并在内存里让引擎接受 GB2312 双字节文本、按中文规则换行。游戏的可执行文件不改动。
-- 字体重新生成：西文字宽与原版一致，中文使用思源黑体（Noto Sans CJK SC），字形按两倍精度存放。
-- 图片由脚本从本机的游戏文件重画，仓库里只有译文和位置。
-- 全部内容打包成一个独立的 `Tron2_zh-CN.rez`。
+- 原版引擎按单字节处理文本，也只在空格处换行。这里用一个替换用的 `CRES.DLL` 承载译文，并在内存里让引擎接受 GB2312 双字节文本、按中文规则换行。`Lithtech.exe` 不改动。
+- 字体重新生成：西文字宽与原版一致，中文使用霞鹜漫黑，笔画和原版的 Tw Cen MT 一样粗细均匀、转角圆润，字形按两倍精度存放。
+- 图片由脚本从本机的游戏文件重画：先抠掉英文、补回底图，再按原字的风格选字体，配上同样的颜色、描边和光晕。仓库里只有译文和位置。
+- 启动器由 `TRONC.dll` 在显示时换成中文，程序自己的英文文本和逻辑不变。
+- 游戏内容打包成一个独立的 `Tron2_zh-CN.rez`。
 
 细节见[技术说明](TECHNICAL.md)。
 
@@ -48,14 +55,16 @@ Killer App Mod 的安装窗口如果在文件复制完后没有响应，先不�
 ```powershell
 python -m pip install -r requirements.txt
 pwsh -File tools/build_dll.ps1
-python tools/images.py --game <游戏目录> --mod-files <补丁安装程序解出的 Retail/REZ> --cjk-font <NotoSansCJK-Regular.ttc>
-python tools/build.py --game <游戏目录> --mod <gamep6.REZ> --cjk-font <NotoSansCJK-Regular.ttc>
-python tools/build_installer.py --version 0.1.2 --engine <补丁的 Lithtech.exe>
+python tools/fonts.py
+python tools/images.py --game <游戏目录> --mod-files <补丁安装程序解出的 Retail/REZ>
+python tools/build.py --game <游戏目录> --mod <gamep6.REZ>
+python tools/launcher.py --exe <游戏目录>/TRON.exe --mfc <游戏目录>/MFC42.DLL
+python tools/build_installer.py --version 0.2.0 --engine <补丁的 Lithtech.exe> --launcher <游戏目录>/TRON.exe
 ```
 
-输入文件的来源和 SHA-256 见 [inputs.json](inputs.json)，`gamep6.REZ` 用补丁安装程序里的英语 16:9 版本。插件生成在 `build/addon`，安装程序生成在 `dist`。
+输入文件的来源和 SHA-256 见 [inputs.json](inputs.json)，`gamep6.REZ` 用补丁安装程序里的英语 16:9 版本。字体从 Google Fonts 下载。插件生成在 `build/addon`，启动器组件生成在 `build/launcher`，安装程序生成在 `dist`。
 
-译文在 [strings.json](locales/zh-CN/strings.json)，译名和写法见[翻译约定](locales/zh-CN/STYLE.md)。
+译文在 [strings.json](locales/zh-CN/strings.json) 和 [launcher.json](locales/zh-CN/launcher.json)。译名和出处见[名词表](locales/zh-CN/GLOSSARY.md)，写法见[翻译约定](locales/zh-CN/STYLE.md)。
 
 ## 许可
 

@@ -1,9 +1,9 @@
 """Redraw the textures that contain readable English text.
 
-usage: images.py --game GAME_DIR --mod-files DIR --cjk-font NotoSansCJK-Regular.ttc [--out DIR]
+usage: images.py --game GAME_DIR --mod-files DIR [--out DIR]
 
-DIR is the REZ folder of the unpacked Killer App Mod 1.1b installer. Pictures are made from the
-local game files; only the text and its place are recorded here.
+DIR is the REZ folder of the unpacked Killer App Mod 1.1b installer. Run fonts.py first. Pictures are
+made from the local game files; only the text, its place and its look are recorded here.
 """
 import argparse
 import io
@@ -11,21 +11,21 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 import build
 import dtx
 import rez
+from lettering import Text, clean, cut_bright, flat_plate, gradient, layer, paint, restore, rows, shift
 
 ROOT = Path(__file__).resolve().parent.parent
-SCALE = 4
 LAB = "TEX/PROTOTYPE/REALWORLD/ENCOMLAB/BASE/"
 EVIL = "TEX/PROTOTYPE/REALWORLD/EVILLAB/BASE/"
 INTRO = "TEX/PROTOTYPE/M01/COURTNEY/INTROM01Y/M01Y_"
 SECURITY = "TEX/PROTOTYPE/M07/COURTNEY/SECURITYM07W/SYMBOLS/M07W_"
 HELP = "INTERFACE/HUD/HELPIMAGES/HELPIMG_"
-FONT = None
 PICTURES = {}
+PICTURES_SOURCE = {}
 
 
 def picture(*names):
@@ -36,60 +36,28 @@ def picture(*names):
     return add
 
 
-# ---- drawing -------------------------------------------------------------------------------
+# ---- helpers -------------------------------------------------------------------------------
 
-def layer(size, items, slant=0.0):
-    """Coverage mask with several pieces of text.
-
-    items: (text, x, y, pixels, weight, anchor, spacing); weight is an extra stroke in pixels and
-    y is the middle of the line. slant shears around the middle of every line.
-    """
-    w, h = size
-    total = Image.new("L", size, 0)
-    for text, x, y, pixels, weight, anchor, spacing in items:
-        big = Image.new("L", (w * SCALE, h * SCALE), 0)
-        draw = ImageDraw.Draw(big)
-        font = ImageFont.truetype(FONT, round(pixels * SCALE), index=2)
-        widths = [font.getlength(c) + spacing * SCALE for c in text]
-        length = sum(widths) - spacing * SCALE
-        left = x * SCALE - {"l": 0, "m": length / 2, "r": length}[anchor]
-        for c, width in zip(text, widths):
-            draw.text((left, y * SCALE), c, 255, font, anchor="lm", stroke_width=round(weight * SCALE))
-            left += width
-        if slant:
-            big = big.transform(big.size, Image.AFFINE, (1, slant, -slant * y * SCALE, 0, 1, 0), Image.BICUBIC)
-        total = ImageChops.lighter(total, big.resize(size, Image.BOX))
-    return total
+def blur(mask, radius, gain=1.0):
+    return mask.filter(ImageFilter.GaussianBlur(radius)).point(lambda v: min(255, int(v * gain)))
 
 
-def paint(image, mask, color):
-    """Blend a colour into the RGB channels and keep alpha."""
-    rgb = image.convert("RGB")
-    rgb.paste(Image.new("RGB", image.size, color), (0, 0), mask)
-    rgb.putalpha(image.getchannel("A"))
-    return rgb
+def dim(mask, share):
+    return mask.point(lambda v: int(v * share))
 
 
-def shift(mask, dx, dy):
-    out = Image.new("L", mask.size, 0)
-    out.paste(mask, (dx, dy))
-    return out
+def clean_alpha(image, box, limit):
+    """Take text out of an alpha channel that repeats the brightness of the picture."""
+    gray = Image.merge("RGB", [image.getchannel("A")] * 3)
+    image.putalpha(cut_bright(gray, box, limit).getchannel("R"))
+    return image
 
 
-def erase(image, box, test, grow=1, radius=3):
-    """Fill the pixels of box for which test(rgb array) holds from their surroundings."""
-    rgb = np.array(image.convert("RGB"))
-    mask = np.zeros(rgb.shape[:2], np.uint8)
-    x0, y0, x1, y1 = box
-    mask[y0:y1, x0:x1] = test(rgb[y0:y1, x0:x1].astype(int)).astype(np.uint8) * 255
-    if grow:
-        mask = cv2.dilate(mask, np.ones((2 * grow + 1,) * 2, np.uint8))
-        clip = np.zeros_like(mask)
-        clip[y0:y1, x0:x1] = 1
-        mask *= clip
-    out = Image.fromarray(cv2.inpaint(rgb, mask, radius, cv2.INPAINT_TELEA))
-    out.putalpha(image.getchannel("A"))
-    return out
+def paint_alpha(image, mask, value):
+    alpha = image.getchannel("A")
+    alpha.paste(value, (0, 0), mask)
+    image.putalpha(alpha)
+    return image
 
 
 def erase_rows(image, box, test):
@@ -115,52 +83,31 @@ def erase_rows(image, box, test):
     return out
 
 
-def fill(image, box, color):
-    alpha = image.getchannel("A")
-    rgb = image.convert("RGB")
-    rgb.paste(color, box)
-    rgb.putalpha(alpha)
-    return rgb
+def emboss(image, mask, face, dark, bright, strength=1.0):
+    """Letters that stand out of a plate and are lit from the upper left."""
+    if face:
+        image = paint(image, mask, face)
+    low = ImageChops.subtract(shift(mask, 1, 1), mask)
+    high = ImageChops.subtract(shift(mask, -1, -1), mask)
+    return paint(paint(image, dim(low, strength), dark), dim(high, strength), bright)
 
 
-def alpha_text(image, box, limit, items):
-    """Replace text in an alpha channel that repeats the brightness of the picture."""
-    gray = Image.merge("RGB", [image.getchannel("A")] * 3).convert("RGBA")
-    gray = erase(gray, box, lambda a: a[..., 0] > limit, 3, 5)
-    for mask, value in items:
-        gray = paint(gray, mask, (value,) * 3)
-    image.putalpha(gray.getchannel("R"))
-    return image
+# ---- opening titles: bold italic sans, wide apart, with a blue glow --------------------------
 
-
-def pale(a):
-    return (a[..., 0] > 20) & (a[..., 0] * 2 > a[..., 2])
-
-
-def brighter(limit):
-    return lambda a: a.max(axis=2) > limit
-
-
-def lines(texts, x, y, step, pixels, weight=0.0, anchor="l", spacing=0):
-    return [(t, x, y + i * step, pixels, weight, anchor, spacing) for i, t in enumerate(texts) if t]
-
-
-# ---- opening titles ------------------------------------------------------------------------
-
-def title(name, image, items, keep):
-    """Rows above keep stay as they are; I textures are coloured, V textures only use alpha."""
+def title(name, image, items, box):
+    """box is cleared; I textures are coloured, V textures only use alpha."""
+    x0, y0, x1, y1 = box
     alpha = np.array(image.getchannel("A"))
-    alpha[keep:] = 0
+    alpha[y0:y1, x0:x1] = 0
     text = layer(image.size, items, slant=0.2)
-    glow = text.filter(ImageFilter.GaussianBlur(2.5)).point(lambda v: min(255, int(v * 0.9)))
+    glow = blur(text, 2.5, 0.9)
     alpha = ImageChops.lighter(Image.fromarray(alpha), ImageChops.lighter(text, glow))
     rgb = image.convert("RGB")
     if "_I" in name:
-        full = np.array(image.convert("RGB"))
-        full[keep:] = 0
-        rgb = Image.fromarray(full)
-        rgb = ImageChops.lighter(rgb, Image.composite(Image.new("RGB", image.size, (41, 140, 230)),
-                                                      Image.new("RGB", image.size), glow))
+        full = np.array(rgb)
+        full[y0:y1, x0:x1] = 0
+        rgb = ImageChops.lighter(Image.fromarray(full), Image.composite(
+            Image.new("RGB", image.size, (41, 140, 230)), Image.new("RGB", image.size), glow))
         rgb.paste((74, 190, 255), (0, 0), text)
     rgb.putalpha(alpha)
     return rgb
@@ -168,216 +115,218 @@ def title(name, image, items, keep):
 
 @picture(INTRO + "I02", INTRO + "V02")
 def presents(name, image):
-    return title(name, image, [("荣誉呈献", 256, 64, 30, 0.5, "m", 6)], 0)
+    return title(name, image, [Text("荣誉呈献", 256, 64, 28, weight=800, anchor="m", spacing=8)], (0, 0, 512, 128))
 
 
 @picture(INTRO + "I03", INTRO + "V03")
 def game_by(name, image):
-    return title(name, image, [("游戏制作", 256, 64, 30, 0.5, "m", 6)], 0)
+    return title(name, image, [Text("游戏制作", 256, 64, 28, weight=800, anchor="m", spacing=8)], (0, 0, 512, 128))
 
 
 @picture(*(INTRO + k + n for k in "IV" for n in ("14", "15", "16")))
 def cast(name, image):
-    role = {"14": "艾伦·布拉德利", "15": "Ma3a", "16": "墨丘利"}[name[-2:]]
-    return title(name, image, [("饰 " + role, 492, 100, 23, 0.35, "r", 3)], 86 if name[-2:] == "15" else 84)
+    number = name[-2:]
+    if number == "15":  # the role is Ma3a, whose original lettering stays
+        return title(name, image, [Text("饰", 372, 96, 18, weight=800, anchor="r")], (330, 86, 382, 128))
+    role = {"14": "艾伦·布拉德利", "16": "墨丘利"}[number]
+    main = Text(role, 497, 96, 23, weight=800, anchor="r", spacing=5)
+    left = {"14": 298, "16": 393}[number]
+    return title(name, image, [main, Text("饰", left, 97, 18, weight=800, anchor="r")], (0, 84, 512, 128))
 
 
 # ---- laboratory ----------------------------------------------------------------------------
 
 @picture(*(LAB + "COMP_%02d" % i for i in range(1, 10)))
 def transfer(name, image):
-    image = erase(image, (30, 76, 226, 110), brighter(118), 3, 5)
+    """Narrow terminal letters with a soft bloom."""
+    box = (30, 76, 226, 110)
+    image = clean_alpha(cut_bright(image, box, 16), box, 16)
     text = "传输完成" if name.endswith("09") else "正在传输数据……"
-    mask = layer(image.size, [(text, 128, 93, 22, 0.25, "m", 1)])
-    image = alpha_text(image, (30, 76, 226, 110), 118, [(mask, 240)])
-    return paint(image, mask, (232, 236, 196))
+    mask = layer(image.size, [Text(text, 128, 93, 23, "tech", anchor="m", spacing=2)])
+    image = paint(image, blur(mask, 1.6, 0.55), (150, 158, 105))
+    image = paint_alpha(paint_alpha(image, blur(mask, 1.6, 0.4), 190), mask, 245)
+    return paint(image, mask, (240, 243, 218))
 
 
 @picture(LAB + "COMP_BLUE")
 def blue_screen(name, image):
-    white = lambda a: a[..., 0] > 120
-    image = erase(image, (8, 70, 250, 205), white, 2, 4)
-    image = fill(image, (103, 73, 152, 88), (190, 214, 236))
-    head = layer(image.size, [("警告！", 129, 81, 13, 0.2, "m", 1)])
-    image = paint(image, head, (40, 80, 150))
-    rows = lines(["系统发生错误 0.0001xb、0.00000xb。", "系统正忙，正在等待显示“关闭程序”对话框。",
-                  "你可以等待其出现，也可以重新启动计算机。"], 128, 101, 14, 11.5, 0.05, "m")
-    rows += lines(["· 按任意键返回菜单并等待", "· 按下闪亮的红色紧急按钮",
-                   "  所有运行中程序的未保存数据都将丢失"], 26, 149, 14, 11.5, 0.05)
-    rows += [("到此为止", 128, 199, 12, 0.1, "m", 1)]
-    body, plate = layer(image.size, rows), Image.new("L", image.size, 0)
-    plate.paste(255, (103, 73, 152, 88))
-    image = alpha_text(image, (8, 70, 250, 205), 150, [(plate, 190), (head, 110), (body, 215)])
-    return paint(image, body, (240, 246, 255))
+    """Roman type on a blue screen; the pale plate behind the heading is the original one."""
+    plate, body = (104, 74, 151, 87), (8, 92, 250, 206)
+    image = cut_bright(erase_rows(image, plate, lambda a: a[..., 0] < 172), body, 18)
+    gray = Image.merge("RGB", [image.getchannel("A")] * 3).convert("RGBA")
+    level = np.array(image.getchannel("A").crop(plate))
+    image.putalpha(erase_rows(gray, plate, lambda a: a[..., 0] < np.percentile(level, 80) - 12).getchannel("R"))
+    image = clean_alpha(image, body, 18)
+    head = layer(image.size, [Text("警告！", 129.5, 80.5, 11, "serif", 900, "m", 1)])
+    lines = rows(["系统发生错误 0.0001xb、0.00000xb。", "系统正忙，正在等待显示“关闭程序”对话框。",
+                  "你可以等待其出现，也可以重新启动计算机。"], 128, 101, 14, 11.5, face="serif", weight=700, anchor="m")
+    lines += rows(["· 按任意键返回菜单并等待", "· 按下闪亮的红色紧急按钮",
+                   "  所有运行中程序的未保存数据都将丢失"], 26, 149, 14, 11.5, face="serif", weight=700)
+    lines += [Text("到此为止", 128, 197, 12, "serif", 700, "m", 1)]
+    text = layer(image.size, lines)
+    image = paint(paint(image, blur(text, 1.2, 0.4), (130, 175, 225)), text, (222, 236, 238))
+    image = paint_alpha(paint_alpha(image, text, 215), head, 120)
+    return paint(image, head, (62, 128, 200))
 
 
 @picture(LAB + "PHONE")
 def phone(name, image):
-    image = erase(image, (14, 54, 68, 71), lambda a: a[..., 1] < 225, 1)
-    return paint(image, layer(image.size, [("未知号码", 17, 62, 12, 0, "l", 0)]), (50, 70, 50))
+    image = clean(image, (14, 55, 66, 69), 14, -1)
+    return paint(image, layer(image.size, [Text("未知号码", 17, 62.5, 12)]), (72, 92, 66))
 
 
 @picture(LAB + "POWER_BOX")
 def power_box(name, image):
-    image = fill(image, (66, 44, 194, 81), (4, 4, 4))
-    rows = [("电力导体", 130, 50, 11, 0, "m", 2), ("本设备的资料可在前台查询", 130, 62, 10, 0, "m", 0),
-            ("j33872900-432    232455 1", 130, 74, 9, 0, "m", 0)]
-    return paint(image, layer(image.size, rows), (190, 190, 190))
+    """The part number in the last line stays as it is."""
+    image = clean(image, (67, 43, 188, 73), 12, 1)
+    mask = layer(image.size, [Text("电力导体", 124, 49, 10, anchor="m", spacing=1), Text("本设备的资料可在前台查询", 69, 63, 9.8)])
+    return paint(image, mask, (178, 178, 178))
 
 
 @picture(LAB + "ZE-M009")
 def relay(name, image):
-    image = fill(image, (19, 43, 111, 86), (4, 4, 4))
-    rows = lines(["远程中继放大", "接线板"], 23, 50, 12, 11, 0.15) + [("美国制造", 26, 76, 11, 0, "l", 2)]
-    return paint(image, layer(image.size, rows), (235, 235, 235))
+    """Wide bold capitals; the unreadable last line stays as it is."""
+    image = clean(image, (21, 43, 108, 76), 14, 1)
+    mask = layer(image.size, rows(["远程中继放大", "接线板"], 22, 49, 11, 10, weight=900, stretch=1.15)
+                 + [Text("美国制造", 25, 71.5, 9.5, weight=400, stretch=1.1, spacing=2)])
+    return paint(image, mask, (240, 240, 240))
 
 
 @picture(LAB + "WHITE_BOARD")
 def white_board(name, image):
-    ink = lambda a: (a[..., 2] - a[..., 0] > 30) & (a[..., 0] < 215)
-    image = erase(image, (0, 100, 512, 182), ink, 3, 5)
-    mask = layer(image.size, [("切勿", 16, 136, 52, 0.7, "l", 2), ("编译 TRON 遗留代码", 134, 137, 37, 0.45, "l", 0)], 0.06)
-    draw = ImageDraw.Draw(mask)
-    draw.line((14, 168, 134, 165), 255, 3)
-    draw.line((10, 176, 128, 172), 235, 2)
-    # Uneven strokes, like the marker of the original.
+    """Marker pen; the double underline is the original one."""
+    box = (0, 104, 512, 159)
+    part = np.array(image.convert("RGB")).astype(int)[box[1]:box[3], box[0]:box[2]]
+    image = restore(image, box, (part[..., 2] - part[..., 0] > 24) & (part[..., 0] < 225), 2)
+    mask = layer(image.size, [Text("切勿", 14, 132, 54, "hand", spacing=0, grow=0.75),
+                              Text("编译“创”遗留代码", 132, 133, 42, "hand", spacing=0, grow=0.6)], 0.05)
+    # An uneven hand, and ink that runs thin in places.
     y, x = np.mgrid[0:256, 0:512].astype(np.float32)
-    bent = cv2.remap(np.array(mask), x + 1.6 * np.sin(y / 9 + x / 60), y + 2.0 * np.sin(x / 31), cv2.INTER_LINEAR)
-    return paint(image, Image.fromarray(bent), (27, 62, 150))
+    bent = cv2.remap(np.array(mask), x + 1.2 * np.sin(y / 9 + x / 60), y + 1.8 * np.sin(x / 31), cv2.INTER_LINEAR)
+    rng = np.random.default_rng(7)
+    thin = cv2.GaussianBlur(rng.normal(0, 1, bent.shape).astype(np.float32), (0, 0), 7)
+    streak = cv2.GaussianBlur(rng.normal(0, 1, bent.shape).astype(np.float32), (0, 0), sigmaX=0.6, sigmaY=5)
+    ink = np.clip(0.93 + 1.6 * thin / thin.std() * 0.08 + streak / streak.std() * 0.05, 0.55, 1)
+    return paint(image, Image.fromarray((bent * ink).clip(0, 255).astype(np.uint8)), (10, 46, 148))
 
 
 @picture(LAB + "LAB_DOOR_SIGN")
 def door_sign(name, image):
-    tops = (14, 61, 108, 158, 205)
-    source = image
-    for i, top in enumerate(tops):
+    """Extended sans on lamps; the dark ones stay as dim as the original."""
+    for i, top in enumerate((14, 61, 108, 158, 205)):
         for left in (18, 264):
-            box = (left + 40, top + 3, left + 206, top + 34)
-            part = np.array(source.convert("RGB").crop(box)).astype(float)
-            # The panels are smooth: fit a surface to the pixels that are not text.
-            yy, xx = np.mgrid[0:part.shape[0], 0:part.shape[1]] / 100.0
-            basis = np.stack([np.ones_like(xx), xx, yy, xx * xx, yy * yy, xx * yy, xx ** 4, xx ** 3], -1).reshape(-1, 8)
-            level = part.sum(axis=2)
-            light = cv2.dilate((level < cv2.medianBlur(level.astype(np.float32), 5) - 4).astype(np.uint8), np.ones((3, 3)))
-            use = light.reshape(-1) == 0
-            if i == 3 and left == 18:
-                use = (cv2.erode((level > 330).astype(np.uint8), np.ones((3, 3))).reshape(-1) > 0)
-            out = np.empty_like(part)
-            for c in range(3):
-                k, *_ = np.linalg.lstsq(basis[use], part[..., c].reshape(-1)[use], rcond=None)
-                out[..., c] = (basis @ k).reshape(part.shape[:2])
-            patch = Image.fromarray(out.clip(0, 255).round().astype(np.uint8))
-            rgb = image.convert("RGB")
-            rgb.paste(patch, box[:2])
-            rgb.putalpha(image.getchannel("A"))
-            image = rgb
-            middle = left + 113
+            lit = i == 3 and left == 18
+            box = (left + 36, top + 3, left + 206, top + 33)
+            image = clean(image, box, 26 if lit else 3.5, -1, grow=1, degree=3)
+            part = np.array(image.convert("RGB").crop(box)).astype(float)
             texts = ("前置放大器", "20 KV 已开启") if i == 3 else ("主放大器", "%d KV 可选开启" % (50, 40, 30, 20, 10)[i])
-            mask = layer(image.size, lines(texts, middle, top + 11, 15.5, 14, 0.1, "m", 1))
-            if i == 3 and left == 18:
-                color = (5, 25, 20)
-            else:
-                color = tuple(int(v * 0.72) for v in out.mean(axis=(0, 1)))
+            mask = layer(image.size, rows(texts, left + 113, top + 11, 15, 13, weight=450, anchor="m", stretch=1.25, spacing=1))
+            color = (4, 18, 14) if lit else tuple(int(v * 0.8) for v in part.mean(axis=(0, 1)))
             image = paint(image, mask, color)
     return image
 
 
-def raised(image, items, face, dark, bright):
-    mask = layer(image.size, items)
-    image = paint(image, shift(mask, 1, 1).filter(ImageFilter.GaussianBlur(0.6)), dark)
-    image = paint(image, shift(mask, -1, -1).point(lambda v: v // 2), bright)
-    return paint(image, mask, face)
-
-
 @picture(LAB + "STORAGE_ROOM_B")
 def storage(name, image):
-    image = fill(image, (0, 0, 104, 50), image.convert("RGB").getpixel((70, 50)))
-    image = fill(image, (86, 27, 104, 50), image.convert("RGB").getpixel((70, 50)))
-    original = PICTURES_SOURCE[name].convert("RGB")
-    rgb = image.convert("RGB")
-    rgb.paste(original.crop((84, 26, 128, 64)), (84, 26))
-    rgb.putalpha(image.getchannel("A"))
-    return raised(rgb, [("储藏室", 5, 18, 27, 0.6, "l", 1)], (255, 255, 255), (12, 32, 60), (70, 130, 190))
+    """White bold letters, a soft shadow below and a pale edge above; the B is the original one."""
+    for box in ((0, 0, 100, 27), (0, 20, 68, 48)):
+        image = clean(image, box, 7, grow=2, degree=1)
+    mask = layer(image.size, [Text("储藏室", 5, 21, 26, weight=800, spacing=1)])
+    image = paint(image, ImageChops.subtract(shift(mask, -1, -2), mask), (52, 112, 172))
+    image = paint(image, blur(ImageChops.lighter(shift(mask, 1, 1), shift(mask, 2, 2)), 0.8), (14, 40, 72))
+    return paint(image, mask, (255, 255, 255))
 
 
 @picture(LAB + "ELEVATOR02", LAB + "ELEVATOR_UP")
 def push(name, image):
-    rgb = image.convert("RGB")
-    box = (11, 55, 54, 73)
-    # Cover the word with the plate next to it, then draw it engraved.
-    strip = np.array(rgb.crop((2, 55, 10, 73)))
-    tile = np.concatenate([strip, strip[:, ::-1]] * 3, axis=1)[:, :43]
-    patch = Image.fromarray(tile)
-    edge = Image.new("L", patch.size, 0)
-    ImageDraw.Draw(edge).rectangle((2, 1, patch.width - 3, patch.height - 2), fill=255)
-    rgb.paste(patch, box[:2], edge.filter(ImageFilter.GaussianBlur(1)))
-    rgb.putalpha(image.getchannel("A"))
-    return raised(rgb, [("按下", 32, 64, 16, 0.2, "m", 3)], (138, 142, 146), (62, 65, 70), (225, 228, 230))
+    box = (10, 55, 55, 73)
+    image = clean(image, box, 9, grow=1, degree=1)
+    mask = layer(image.size, [Text("按下", 32, 64, 16, weight=600, anchor="m", spacing=3)])
+    return emboss(image, mask, (143, 147, 153), (78, 80, 84), (196, 199, 204))
 
 
 @picture(EVIL + "ZS-S003")
 def fcon(name, image):
-    dark = lambda a: a.sum(axis=2) < 330
-    clean = erase(image, (20, 222, 234, 246), dark, 3, 5)
-    noise = np.random.default_rng(3).normal(0, 4, (24, 214, 1))
-    array = np.array(clean.convert("RGB")).astype(float)
-    array[222:246, 20:234] += noise
-    clean = Image.fromarray(array.clip(0, 255).astype(np.uint8))
-    clean.putalpha(image.getchannel("A"))
-    return raised(clean, [("未来控制工业", 128, 233, 20, 0.5, "m", 9)], (92, 42, 104), (40, 16, 48), (205, 185, 222))
+    """Narrow bold letters pressed into brushed metal."""
+    image = clean(image, (20, 221, 236, 247), 26, grow=1, degree=1)
+    mask = layer(image.size, [Text("未来控制工业", 127, 233.5, 19, weight=900, anchor="m", spacing=7)])
+    image = emboss(image, mask, None, (62, 40, 76), (206, 188, 226))
+    return paint(image, dim(mask, 0.92), gradient(image.size, 224, 243, [(74, 34, 88), (110, 58, 126)]))
 
 
 @picture(EVIL + "ZS-C004")
 def power_module(name, image):
-    image = fill(image, (72, 18, 148, 28), (44, 44, 46))
-    return paint(image, layer(image.size, [("电源模块", 73, 23, 11, 0.1, "l", 1)]), (240, 240, 240))
+    # The empty part of the plate, right of the number, covers the word line.
+    free = image.convert("RGB").crop((113, 9, 148, 18))
+    alpha, rgb = image.getchannel("A"), image.convert("RGB")
+    for x in (71, 106, 113):
+        rgb.paste(free, (x, 19))
+    rgb.putalpha(alpha)
+    image = rgb
+    return paint(image, layer(image.size, [Text("电源模块", 72, 23.5, 9.5, weight=800, stretch=1.3, spacing=1)]), (236, 236, 236))
+
+
+def crate_strips(image, strips, size):
+    """Worn roman capitals: the scratches of the label run over the new letters too."""
+    for (box, text, spacing) in strips:
+        image = clean(image, box, 16, -1, grow=0, degree=1)
+        x0, y0, x1, y1 = box
+        mask = np.array(layer(image.size, [Text(text, (x0 + x1) / 2, (y0 + y1) / 2, size, "serif", 900, "m", spacing, 1.35)]))
+        back = np.array(image.convert("RGB")).astype(float).mean(2)
+        area = back[y0:y1, x0:x1]
+        worn = np.clip((back - np.median(area) - 8) / 40, 0, 1)
+        image = paint(image, Image.fromarray((mask * 0.88 * (1 - worn)).astype(np.uint8)), (24, 52, 38))
+    return image
 
 
 @picture(LAB + "BOX02B")
 def oranges(name, image):
-    image = fill(image, (59, 27, 197, 38), (43, 116, 62))
-    image = fill(image, (59, 102, 197, 113), (43, 116, 62))
-    rows = [("秘密果园", 128, 32, 12, 0.3, "m", 14), ("熟甜橙", 128, 107, 12, 0.3, "m", 20)]
-    return paint(image, layer(image.size, rows), (18, 32, 22))
+    return crate_strips(image, (((60, 27, 196, 38), "秘密果园", 14), ((60, 102, 196, 113), "熟甜橙", 22)), 11.5)
 
 
 @picture(LAB + "BOX02A")
 def oranges_small(name, image):
-    label = oranges(name, PICTURES_SOURCE[LAB + "BOX02B"]).convert("RGB").crop((54, 23, 204, 118))
+    """The same label at about half the size: only its two strips are replaced."""
+    label = oranges(name, PICTURES_SOURCE[LAB + "BOX02B"]).convert("RGB").crop((54, 23, 204, 118)).resize((81, 51), Image.LANCZOS)
     rgb = image.convert("RGB")
-    rgb.paste(label.resize((81, 51), Image.LANCZOS), (85, 9))
+    for box in ((3, 2, 77, 8), (3, 42, 77, 48)):
+        rgb.paste(label.crop(box), (85 + box[0], 9 + box[1]))
     rgb.putalpha(image.getchannel("A"))
     return rgb
 
 
+NOTICE = ("《疯狂空间》归 ENCOM 公司所有", "别想着偷走或盗版它")
+
+
 @picture(LAB + "SPACE_PARANOIDS")
 def paranoids(name, image):
-    warm = lambda a: (a[..., 0] > 90) & (a[..., 0] - a[..., 2] > 40)
-    image = erase(image, (0, 150, 236, 202), warm, 3, 5)
-    mask = layer(image.size, [("太空偏执狂", 118, 174, 40, 0.8, "m", 3)])
-    image = paint(image, shift(mask, 1, 2), (150, 30, 5))
-    image = paint(image, mask, (250, 130, 25))
-    return notice(image, 92, 478, ("《太空偏执狂》归 ENCOM 公司所有", "别想着偷走或盗版它"))
-
-
-def notice(image, x, y, texts):
-    """The two small lines of the posters stand on a flat dark background."""
-    back = image.convert("RGB").getpixel((x + 60, y - 4))
-    image = fill(image, (x, y, min(256, x + 164), y + 19), back)
-    return paint(image, layer(image.size, lines(texts, x + 2, y + 4, 11, 9.5)), (190, 190, 190))
+    """Heavy orange letters with a dark red block shadow."""
+    box = (0, 152, 236, 200)
+    part = np.array(image.convert("RGB")).astype(int)[box[1]:box[3], box[0]:box[2]]
+    image = restore(image, box, (part[..., 0] > 60) & (part[..., 0] - part[..., 2] > 25), 2)
+    mask = layer(image.size, [Text("疯狂空间", 118, 174, 43, weight=900, anchor="m", spacing=9)])
+    for step in (3, 2, 1):
+        image = paint(image, shift(mask, step // 2 + 1, step), (134 + 14 * (3 - step), 28, 4))
+    image = paint(image, mask, (255, 128, 22))
+    image = clean(image, (92, 478, 256, 500), 14, 1, grow=1, degree=1)
+    return paint(image, layer(image.size, rows(NOTICE, 94, 484, 10.5, 9.5)), (185, 185, 182))
 
 
 @picture(LAB + "LIGHT_CYCLE_POSTER")
 def light_cycle(name, image):
-    image = fill(image, (0, 106, 216, 156), (0, 0, 0))
-    mask = layer(image.size, [("光 轮", 104, 131, 44, 0.8, "m", 8)])
-    image = paint(image, mask.filter(ImageFilter.GaussianBlur(3)), (120, 0, 0))
-    image = paint(image, mask.filter(ImageFilter.MaxFilter(3)), (235, 215, 210))
-    image = paint(image, mask, (225, 10, 10))
-    texts = ("《太空偏执狂》归 ENCOM 公司所有", "别想着偷走或盗版它")
-    image = notice(image, 48, 189, texts)
-    image = fill(image, (134, 480, 256, 508), image.convert("RGB").getpixel((100, 500)))
-    return paint(image, layer(image.size, lines(texts, 250, 487, 12, 8.5, 0, "r")), (190, 190, 190))
+    """Tall squared red letters, a white edge at the lower right and a red glow on black."""
+    box = (0, 100, 216, 153)
+    part = np.array(image.convert("RGB")).astype(int)[box[1]:box[3], box[0]:box[2]]
+    image = restore(image, box, part[..., 0] > 3, 0)
+    mask = layer(image.size, [Text("光轮", 104, 131, 43, "tech", anchor="m", spacing=34, stretch=1.35, grow=0.4)])
+    glow = blur(mask, 4, 1.5)
+    image = paint(image, ImageChops.darker(glow, Image.new("L", image.size, 255)), (92, 0, 0))
+    image = paint(image, shift(mask, 1, 1), (255, 225, 220))
+    image = paint(image, mask, gradient(image.size, 112, 150, [(255, 20, 20), (225, 0, 0)]))
+    for spot in ((46, 188, 206, 208), (134, 480, 256, 510)):
+        image = clean(image, spot, 14, 1, grow=1, degree=1)
+    image = paint(image, layer(image.size, rows(NOTICE, 50, 193, 9.5, 9.2)), (180, 180, 180))
+    return paint(image, layer(image.size, rows(NOTICE, 250, 487, 11, 8.8, anchor="r")), (180, 180, 180))
 
 
 # ---- security station ----------------------------------------------------------------------
@@ -388,52 +337,71 @@ def badge(name, image):
     alpha = image.getchannel("A")
     alpha.paste(0, (24, 4, 256, 41))
     image = Image.new("RGB", image.size, (255, 0, 0))  # the original has a stray note under the letters
-    image.putalpha(ImageChops.lighter(alpha, layer(alpha.size, [(who, 27, 23, 32, 0.5, "l", 0)])))
+    image.putalpha(ImageChops.lighter(alpha, layer(alpha.size, [Text(who, 27, 22, 32, weight=560)])))
     return image
 
 
 @picture(SECURITY + "S71", SECURITY + "S72")
 def lift(name, image):
+    """Only alpha draws this one; the bold word stands below the shaft."""
     alpha = np.array(image.getchannel("A"))
     h, w = alpha.shape
-    top, bottom, left, right = int(h * .82), int(h * .98), int(w * .28), int(w * .74)
-    value = int(alpha[top:bottom, left:right].max())
-    alpha[top:bottom, left:right] = 0
-    mask = layer((w, h), [("上" if name.endswith("71") else "下", w / 2, h * .9, h * .155, h / 400, "m", 0)])
-    image.putalpha(ImageChops.lighter(Image.fromarray(alpha), mask.point(lambda v: v * value // 255)))
-    rgb = np.array(image)
-    lit = np.array(mask) > 0
-    rgb[lit, :3] = np.median(np.array(image)[np.array(image.getchannel("A")) > 20][:, :3], axis=0)
-    return Image.fromarray(rgb)
+    spot = slice(int(h * .82), int(h * .98)), slice(int(w * .28), int(w * .74))
+    source = np.array(image)
+    letters = source[spot][source[spot][..., 3] >= alpha[spot].max() * 0.9]
+    value, color = int(alpha[spot].max()), np.median(letters[:, :3], axis=0)
+    alpha[spot] = 0
+    mask = layer((w, h), [Text("上" if name.endswith("71") else "下", w / 2, h * .905, h * .125, weight=900, anchor="m", stretch=1.15)])
+    out = source.copy()
+    out[np.array(mask) > 0, :3] = color
+    out[..., 3] = np.maximum(alpha, np.array(mask).astype(int) * value // 255)
+    return Image.fromarray(out)
 
 
 # ---- interface -----------------------------------------------------------------------------
 
 @picture("INTERFACE/LOADING/LOADING_BASE")
 def loading(name, image):
-    image = fill(image, (108, 30, 404, 102), (0, 0, 0))
-    mask = layer(image.size, [("读取中", 256, 62, 44, 0.4, "m", 48)])
-    image = paint(image, mask.filter(ImageFilter.GaussianBlur(3)).point(lambda v: min(255, v * 2)), (30, 80, 130))
-    return paint(image, mask, (230, 245, 255))
+    """Thin round letters under the same scan lines as the brackets."""
+    box = (106, 40, 408, 100)
+    part = np.array(image.convert("RGB")).astype(int)[box[1]:box[3], box[0]:box[2]]
+    image = restore(image, box, part.max(2) > 6, 2)
+    mask = layer(image.size, [Text("读取中", 256, 65, 40, "ui", anchor="m", spacing=52)])
+    image = paint(image, blur(mask, 2.4, 1.1), (20, 70, 150))
+    array = np.array(gradient(image.size, 46, 86, [(205, 228, 255), (225, 242, 255), (200, 236, 255)])).astype(float)
+    array[np.arange(array.shape[0]) % 4 < 2] = 255
+    return paint(image, mask, Image.fromarray(array.astype(np.uint8)))
 
 
 @picture(*("INTERFACE/MENU/SPRTEX/LOADING_%02d" % i for i in range(1, 17)))
 def loading_frame(name, image):
-    """The original animation: the word stands still, is torn into rows and smeared sideways."""
+    """The original animation: a still word, and pale copies cut into columns (frames 16 to 4) or rows
+    (6 to 15) that slide apart and close again."""
     frame = int(name[-2:])
-    mask = layer(image.size, [("读取中", 128, 32, 36, 0.5, "m", 26)])
-    word = np.array(mask).astype(np.float32)
-    amount = abs(((frame - 5) % 16) / 8 - 1)  # 1 when still (frame 5), 0 when fully torn
-    tear = (1 - amount) ** 1.2
+    mask = np.array(layer(image.size, [Text("读取中", 128, 32.5, 30, "block", anchor="m", spacing=44, stretch=1.4, grow=0.25, square=True)])).astype(np.float32)
+    columns = {16: 8, 1: 6, 2: 5, 3: 4, 4: 2}.get(frame, 0)
+    slide = {6: 2, 7: 5, 8: 9, 9: 12, 10: 11, 11: 10, 12: 9, 13: 7, 14: 5, 15: 3}.get(frame, 0)
+    ghost = np.zeros_like(mask)
     rng = np.random.default_rng(frame)
-    offsets = np.repeat(rng.normal(0, 14 * tear, 22), 3)[:64]
-    torn = np.stack([np.roll(word[y], int(round(offsets[y]))) for y in range(64)])
-    smear = cv2.blur(word, (max(1, int(50 * tear)) | 1, 1)) * tear
-    light = np.clip(word * (0.6 + 0.4 * amount) + torn * 0.45 * (tear > 0.05) + smear * 0.6, 0, 255)
-    glow = cv2.GaussianBlur(light, (0, 0), 3.5)
+    for sign in (-1, 1):
+        copy = np.zeros_like(mask)
+        if columns:
+            for i, x in enumerate(range(0, 256, 4)):
+                push_by = columns if frame != 16 else int(rng.integers(0, columns + 1))
+                copy[:, x:x + 4] = np.roll(mask[:, x:x + 4], sign * (push_by if i % 2 else -push_by), axis=0)
+        elif slide:
+            for i, y in enumerate(range(0, 64, 3)):
+                copy[y:y + 3] = np.roll(mask[y:y + 3], sign * (slide if i % 2 else slide // 3), axis=1)
+        ghost = np.maximum(ghost, copy)
+    apart = max(slide / 12, columns / 12 if frame == 16 else 0)
+    streak = cv2.blur(mask, (61, 1)) * (0.25 + 0.5 * apart)
+    glow = cv2.GaussianBlur(mask, (0, 0), 4) * 1.5
     out = np.zeros((64, 256, 3), np.float32)
-    for c, (g, l) in enumerate(((0.05, 0.85), (0.85, 1.0), (0.95, 1.0))):
-        out[..., c] = glow * g + light * l
+    core = np.array((255 - 100 * apart, 255, 255))
+    for c, g in enumerate((0.0, 0.72, 0.8)):
+        level = np.maximum(glow * g, streak * (0.1, 0.55, 0.65)[c])
+        pale = ghost * (0.62 if frame != 5 else 0) * (0.86, 1.02, 1.04)[c]
+        out[..., c] = np.maximum(np.maximum(level, pale), mask * core[c] / 255)
     rgb = Image.fromarray(out.clip(0, 255).astype(np.uint8))
     rgb.putalpha(image.getchannel("A"))
     return rgb
@@ -441,98 +409,108 @@ def loading_frame(name, image):
 
 @picture(*("INTERFACE/PORTRAITS/PORTRAIT_" + n for n in ("HELPFILE", "LEVELUP", "OBJECTIVES", "SUBROUTINES")))
 def portrait(name, image):
+    """Narrow bold letters in the frame at the bottom."""
     text = {"FILE": "帮助文件", "ELUP": "升级", "IVES": "任务更新", "INES": "子程序"}[name[-4:]]
-    box = np.array(image.convert("RGB"))[43:53, 25:84].reshape(-1, 3)
-    image = fill(image, (25, 43, 84, 53), tuple(int(v) for v in np.median(box[box[:, 0] <= 40], axis=0)))
-    alpha = np.array(image.getchannel("A"))
-    alpha[43:53, 25:84] = alpha[43:53, 25:84].min(axis=1, keepdims=True)
-    mask = layer(image.size, [(text, 54.5, 48, 11, 0.15, "m", {2: 8, 3: 4, 4: 2}[len(text)])])
-    image.putalpha(ImageChops.lighter(Image.fromarray(alpha), mask))
+    box = (25, 43, 84, 53)
+    image = flat_plate(image, box)
+    alpha = flat_plate(Image.merge("RGB", [image.getchannel("A")] * 3), box).getchannel("R")
+    mask = layer(image.size, [Text(text, 53.5, 47.6, 10.5, weight=800, anchor="m", spacing={2: 8, 3: 4, 4: 2.5}[len(text)])])
+    image.putalpha(ImageChops.lighter(alpha, mask))
     return paint(image, mask, (255, 255, 255))
 
 
 def scan(image, mask, color):
     """Text under scan lines: every other row is darker, as in the original."""
     array = np.array(mask).astype(float)
-    array[1::2] *= 0.72
+    array[1::2] *= 0.78
     return paint(image, Image.fromarray(array.astype(np.uint8)), color)
+
+
+def pale(a):
+    return (a[..., 0] > 8) & (a[..., 0] * 2.6 > a[..., 2])
 
 
 @picture(HELP + "BUILDPOINTS")
 def build_points(name, image):
-    image = erase_rows(image, (14, 20, 124, 48), lambda a: a[..., 0] > 12)
-    return scan(image, layer(image.size, [("杰特 v1.0.0", 19, 33, 22, 0.4, "l", 0)]), (95, 175, 255))
+    """Only the name changes; the version number is the original one."""
+    image = erase_rows(image, (14, 20, 52, 48), lambda a: a[..., 0] > 12)
+    return scan(image, layer(image.size, [Text("杰特", 13, 32.5, 20, "ui", grow=0.45)]), (85, 165, 255))
 
 
 @picture(HELP + "SUBROUTINES")
 def subroutines(name, image):
     image = erase_rows(image, (26, 72, 94, 90), None)
     image = erase_rows(image, (44, 106, 124, 136), None)
-    image = scan(image, layer(image.size, [("目录", 28, 80, 15, 0, "l", 1), ("Y 轴增幅", 46, 112, 14, 0, "l", 0),
-                                           ("子程序", 90, 128, 11, 0, "l", 0)]), (225, 238, 255))
-    return paint(image, layer(image.size, [("Alpha 版", 46, 128, 11, 0.1, "l", 0)]), (225, 20, 40))
+    image = scan(image, layer(image.size, [Text("目录", 28, 80, 15, "ui", spacing=1), Text("Y 轴增幅", 46, 112, 14, "ui"),
+                                           Text("子程序", 88, 127, 11, "ui")]), (225, 238, 255))
+    return paint(image, layer(image.size, [Text("Alpha 版", 46, 127, 11, "ui", grow=0.1)]), (225, 20, 40))
 
 
 @picture(HELP + "PERFORMANCE")
 def performance(name, image):
-    image = erase_rows(image, (174, 17, 230, 33), None)
-    items = [("杰特 v5.0.0", 176, 24, 11.5, 0, "l", 0)]
-    places = (("生命", 71, 162), ("能量", 101, 162), ("武器效率", 131, 216), ("传输速率", 162, 192), ("处理器", 191, 174))
+    image = erase_rows(image, (172, 17, 191, 33), None)
+    items = [Text("杰特", 170, 24, 10.5, "ui")]
+    places = (("生命", 71, 162), ("能量", 101, 162), ("武器效率", 131, 216), ("传输速率", 162, 192), ("处理器", 191, 184))
     for text, y, right in places:
         image = erase_rows(image, (131, y - 5, right + 6, y + 6), None if y < 180 else pale)
-        items.append((text, 132, y, 10.5, 0, "l", 0))
-    return scan(image, layer(image.size, items), (215, 225, 245))
+        items.append(Text(text, 132, y + 0.5, 9.8, "ui", grow=0.08))
+    return scan(image, layer(image.size, items), (220, 230, 248))
 
 
 # ---- the mod's pause picture ----------------------------------------------------------------
 
 PAUSE_TOP = ("为《TRON 2.0》加入 16:9 和 16:10 宽屏支持", "单人模式新增无敌、权限和黄金子程序作弊功能",
-             "光盘竞技场和消解模式新增多人角色", "多人角色新增外观样式和颜色", "消解模式新增光棒基元和能量爪武器",
-             "消解模式新增 3D 强化道具", "光轮和超级光轮新增多种颜色", "光轮新增闪光轮辐和渐变光墙", "还有各种调整和修复……")
+             "光盘竞技场和分解模式新增多人角色", "多人角色新增外观样式和颜色", "分解模式新增光棒基元和能量爪武器",
+             "分解模式新增 3D 强化道具", "光轮和超级光轮新增多种颜色", "光轮新增闪光轮辐和渐变光墙", "还有各种调整和修复……")
 PAUSE_BOTTOM = ("安装 Killer App Mod 后支持 16:9 和 16:10 宽屏", "16 个全新单人关卡（含过场动画）",
                 "扮演杰里米·鲍尔斯进入电脑世界，从 ENCOM、", " 俄罗斯间谍卫星、五角大楼、英国军情六处和",
                 " Bold Ventures International 窃取机密", "消灭所到之处的一切腐化", "乘坐太阳帆船",
-                "偷取识别者，造访广阔的数字世界", "逃离成群的网格虫")
+                "偷取识别器，造访广阔的数字世界", "逃离成群的网格虫")
 
 
 def pause(image):
     """The 16:9 picture is the 4:3 one squeezed to the middle; rows are the same in both."""
-    w, h = image.size
     x = lambda v: round(80 + v * 0.75)  # 4:3 column to 16:9 column
-    cyan = lambda a: (a[..., 1] > 70) & (a[..., 1] - a[..., 0] > 35)
-    image = erase(image, (x(226), 14, x(634), 158), cyan, 2, 4)
-    image = erase(image, (x(2), 324, x(402), 468), cyan, 2, 4)
-    image = erase(image, (x(166), 222, x(458), 259), lambda a: (a[..., 1] > 95) & (a[..., 2] > 130), 3, 4)
-    wide = [("· " + t, 228, 26 + i * 15.1, 13, 0.1, "l", 0) for i, t in enumerate(PAUSE_TOP)]
-    wide += [(("  " if t[0] == " " else "· ") + t.strip(), 5, 336 + i * 15.0, 13, 0.1, "l", 0) for i, t in enumerate(PAUSE_BOTTOM)]
 
-    def squeeze(items):
-        out = Image.new("L", (w, h), 0)
-        out.paste(layer((w, h), items).resize((480, h), Image.LANCZOS), (80, 0))
-        return out
-    image = paint(image, squeeze(wide), (60, 235, 240))
-    head = squeeze([("游戏已暂停", 312, 240, 38, 0.9, "m", 14)])
-    image = paint(image, head.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.GaussianBlur(1)), (20, 100, 160))
-    return paint(image, head, (205, 238, 255))
+    def cut(image, box, test, grow):
+        x0, y0, x1, y1 = box
+        part = np.array(image.convert("RGB")).astype(int)[y0:y1, x0:x1]
+        return restore(image, box, test(part), grow)
+    cyan = lambda a: (a[..., 1] > 45) & (a[..., 1] - a[..., 0] > 20)
+    image = cut(image, (x(226), 14, x(634), 158), cyan, 2)
+    image = cut(image, (x(2), 324, x(402), 468), cyan, 2)
+    image = cut(image, (x(166), 222, x(458), 259), lambda a: (a[..., 1] > 120) | (a[..., 2] - a[..., 0] > 45), 3)
+    # The bolt runs on behind the letters.
+    bolt = Image.new("L", (640 * 4, 480 * 4), 0)
+    ImageDraw.Draw(bolt).line([(4 * a, 4 * b) for a, b in ((243, 222), (258, 231), (272, 228), (291, 241), (306, 236), (327, 247),
+                                                           (346, 240), (365, 246), (380, 243), (396, 256))], 255, 7, joint="curve")
+    bolt = bolt.resize((640, 480), Image.BOX)
+    image = paint(paint(image, blur(bolt, 2.5, 2.0), (62, 20, 190)), bolt, (120, 90, 255))
+    items = [Text("· " + t, x(228), 26 + i * 15.1, 13, "ui", grow=0.2, stretch=0.88) for i, t in enumerate(PAUSE_TOP)]
+    items += [Text(("  " if t[0] == " " else "· ") + t.strip(), x(5), 336 + i * 15.0, 13, "ui", grow=0.2, stretch=0.88)
+              for i, t in enumerate(PAUSE_BOTTOM)]
+    image = paint(image, layer(image.size, items), (50, 235, 235))
+    return launcher_title(image, [Text("游戏已暂停", x(312), 240, 31, "block", anchor="m", spacing=17, stretch=1.1, grow=0.6, square=True)],
+                          226, 255, (24, 92, 150))
+
+
+def launcher_title(image, items, top, bottom, edge):
+    """Squared block letters, white to pale blue, with a dark blue edge."""
+    mask = layer(image.size, items)
+    image = paint(image, blur(mask.filter(ImageFilter.MaxFilter(5)), 1), edge)
+    return paint(image, mask, gradient(image.size, top, bottom, [(232, 248, 255), (214, 240, 255), (128, 204, 250)]))
 
 
 # ---- program -------------------------------------------------------------------------------
 
-PICTURES_SOURCE = {}
-
-
 def main():
-    global FONT
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--game", type=Path, required=True)
     p.add_argument("--mod-files", type=Path, required=True)
-    p.add_argument("--cjk-font", type=Path, required=True)
     p.add_argument("--out", type=Path, default=ROOT / "build/images")
     a = p.parse_args()
-    FONT = str(a.cjk_font)
     pause_file = a.mod_files / "INTERFACE/169/PAUSE.PCX"
-    for name, path in (("Game.rez", a.game / "Game.rez"), ("Game2.rez", a.game / "Game2.rez"),
-                       ("PAUSE.PCX", pause_file), ("NotoSansCJK-Regular.ttc", a.cjk_font)):
+    for name, path in (("Game.rez", a.game / "Game.rez"), ("Game2.rez", a.game / "Game2.rez"), ("PAUSE.PCX", pause_file)):
         build.verify(name, path)
     raw = {}
     for archive in ("Game.rez", "Game2.rez"):
