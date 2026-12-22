@@ -176,6 +176,10 @@ int main(int argc, char** argv) {
     if (!cres) { printf("cres did not load: %lu\n", GetLastError()); return 2; }
     printf("state: %s\n", reinterpret_cast<const char*(*)()>(GetProcAddress(cres, "LocalizationState"))());
 
+    auto Padding = reinterpret_cast<int(*)(int, int, int)>(GetProcAddress(cres, "LocalizationPadding"));
+    CHECK(Padding(1009, 1920, 1080) == 8 && Padding(1009, 1680, 1050) == 5 && Padding(1009, 1600, 1200) == 0);
+    CHECK(Padding(22593, 1366, 768) == 14 && Padding(22593, 1280, 800) == 16 && Padding(22593, 1280, 1024) == 19);
+
     // --- strings through the game's own import slots
     for (uint8_t* module : {g_base, reinterpret_cast<uint8_t*>(shell)}) {
         if (!module) continue;
@@ -195,6 +199,8 @@ int main(int argc, char** argv) {
             WideCharToMultiByte(936, WC_NO_BEST_FIT_CHARS, w, n, nullptr, 0, nullptr, &lost);
             if (lost) continue;  // Latin-1 leftovers
             std::string want = gb(std::wstring(w, n).c_str());
+            int pad = Padding(id, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            want.insert(0, pad, '\n');
             char big[8192];
             int k = LoadA(cres, id, big, sizeof big);
             if (k != static_cast<int>(want.size()) || memcmp(big, want.data(), k)) { ++g_failures; printf("FAIL string %u\n", id); }

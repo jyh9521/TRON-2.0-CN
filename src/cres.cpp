@@ -22,6 +22,31 @@ bool isTrail(unsigned c) { return c >= 0xA1 && c <= 0xFE; }
 
 // ---------------------------------------------------------------- strings
 
+// Lines that the interface pushes below its scaled layout with leading newlines.
+// The mod ships one string table per picture shape; one table serves all here.
+struct Padding { UINT id; uint8_t wide, tall, normal; };  // 16:9, 16:10, 4:3
+constexpr Padding kPadding[] = {{1009, 8, 5, 0}, {1019, 8, 5, 0}, {22593, 14, 16, 19}};
+
+int paddingFor(const Padding& p, int width, int height) {
+    if (width <= 0 || height <= 0) return p.wide;
+    double shape = static_cast<double>(width) / height;
+    return shape > 1.69 ? p.wide : shape > 1.45 ? p.tall : p.normal;
+}
+
+int leadingNewlines(UINT id) {
+    for (auto& p : kPadding) {
+        if (p.id != id) continue;
+        RECT area{};
+        DWORD process = 0;
+        HWND window = GetForegroundWindow();
+        if (window) GetWindowThreadProcessId(window, &process);
+        if (process != GetCurrentProcessId() || !GetClientRect(window, &area) || area.bottom < 200)
+            area = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+        return paddingFor(p, area.right, area.bottom);
+    }
+    return 0;
+}
+
 std::string resourceString(UINT id, bool* found) {
     const wchar_t* text = nullptr;
     int n = LoadStringW(g_self, id, reinterpret_cast<LPWSTR>(&text), 0);
@@ -29,6 +54,7 @@ std::string resourceString(UINT id, bool* found) {
     std::string out;
     if (n <= 0) return out;
     out.reserve(n * 2);
+    out.assign(leadingNewlines(id), '\n');
     for (int i = 0; i < n; ++i) {
         if (text[i] < 0x80) {
             out.push_back(static_cast<char>(text[i]));
@@ -433,6 +459,11 @@ bool hookEngine(HMODULE engine) {
 }  // namespace
 
 extern "C" __declspec(dllexport) const char* __cdecl LocalizationState() { return g_state; }
+extern "C" __declspec(dllexport) int __cdecl LocalizationPadding(int id, int width, int height) {
+    for (auto& p : kPadding)
+        if (p.id == static_cast<UINT>(id)) return paddingFor(p, width, height);
+    return 0;
+}
 
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     if (reason != DLL_PROCESS_ATTACH) return TRUE;

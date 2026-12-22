@@ -11,7 +11,8 @@ RT_CURSOR, RT_STRING, RT_GROUP_CURSOR = 1, 6, 12
 
 def resources(filename):
     """Yield (type, name, language, data); type and name are int or str."""
-    pe = pefile.PE(filename, fast_load=True)
+    with open(filename, "rb") as f:
+        pe = pefile.PE(data=f.read(), fast_load=True)
     pe.parse_data_directories([pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
 
     def key(e):

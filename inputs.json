@@ -1,0 +1,34 @@
+{
+  "files": {
+    "Game.rez": {
+      "origin": "Steam 版",
+      "sha256": [
+        "7bc04bea10e51dc345e2f8f3800ad975c65445c9c73d8b50356d4c0809d64068"
+      ]
+    },
+    "gamep6.REZ": {
+      "origin": "Killer App Mod 1.1b，英语，16:9",
+      "sha256": [
+        "c7162360d7267d932efdc8881b9b1aaa7e70effe7d0ff64e0ebbe93772ed1afe"
+      ]
+    },
+    "Lithtech.exe": {
+      "origin": "Killer App Mod 1.1b，仅用于离线测试",
+      "sha256": [
+        "63abeda1d8a003538811f12cecec91ef31ace229b95bb35e02042be24592a9ca"
+      ]
+    },
+    "NotoSansCJK-Regular.ttc": {
+      "origin": "Noto CJK，SIL OFL 1.1",
+      "sha256": [
+        "b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a"
+      ]
+    },
+    "ka_mod_v1x1b_sfx.exe": {
+      "origin": "Killer App Mod 1.1b 安装程序，解出 gamep6.REZ 和 Lithtech.exe",
+      "sha256": [
+        "d600b8914dc4569f35ebadc60d1fe856afe471be7c65737dc10c6c65b7c2b694"
+      ]
+    }
+  }
+}
