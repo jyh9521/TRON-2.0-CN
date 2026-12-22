@@ -334,6 +334,73 @@ int main(int argc, char** argv) {
             for (int e : ends) if (static_cast<int>(i) == e) CHECK(!(isalpha(min(text[i], 255)) && text[i] < 256 && text[i + 1] < 256 && isalpha(text[i + 1])));
     }
     fclose(out);
+    // Every subtitle, laid out the way the game does it: created empty, text, then
+    // width. Each line has to sit in the middle of its box, also in a used object.
+    for (int scale : {1, 3, 6}) {
+        const int wrap = 256 * scale;
+        void* used = nullptr;
+        int lines = 0;
+        for (UINT id = 10000; id < 65535; ++id) {
+            const wchar_t* line = nullptr;
+            int n = LoadStringW(cres, id, reinterpret_cast<LPWSTR>(&line), 0);
+            if (n <= 0) continue;
+            std::string s = gb(std::wstring(line, n).c_str());
+            for (int pass = 0; pass < 2; ++pass) {
+                void* poly = used;
+                if (!pass || !used) {
+                    Text blank("");
+                    uint8_t factory[8] = {0, 0, 0, 0, 1};
+                    poly = reinterpret_cast<void*(__fastcall*)(void*, int, void*, WideString*, float, float, int)>(0x55DEF0)(factory, 0, font, &blank.s, 0.f, 0.f, 3);
+                    method<int>(poly, 0x7C / 4, 16 * scale);
+                    if (!used) used = poly;
+                }
+                method<int>(poly, 0x0C / 4, s.c_str());
+                method<int>(poly, 0xAC / 4, wrap);
+                method<int>(poly, 0x10 / 4, 0.f, 0.f);
+                auto text = field<uint16_t*>(poly, 0x14);
+                auto q = field<Quad*>(poly, 4);
+                int first = 0, count = static_cast<int>(length(poly));
+                for (int e : lineEnds(poly)) {
+                    float left = 1e9f, right = -1e9f;
+                    for (int i = first; i <= e && i < count; ++i)
+                        if (text[i] > ' ') { left = min(left, q[i].v[0].x); right = max(right, q[i].v[1].x); }
+                    first = e + 1;
+                    if (right < left) continue;
+                    ++lines;
+                    float off = (left + right - wrap) / 2 / scale;
+                    if (left < -1 || right > wrap + 1 || off < -4 || off > 4) {
+                        ++g_failures;
+                        printf("FAIL subtitle %u, scale %d: %.0f to %.0f of %d\n", id, scale, left, right, wrap);
+                    }
+                }
+            }
+        }
+        printf("subtitles at %dx: %d lines centred\n", scale, lines);
+        CHECK(lines > 4000);
+    }
+    if (shell) {
+        auto code = reinterpret_cast<uint8_t*>(shell);
+        CHECK(strstr(reinterpret_cast<const char*(*)()>(GetProcAddress(cres, "LocalizationState"))(), "subtitles=1"));
+        CHECK(code[0xF3B00] == 3 && code[0xF3A83] == 0xE8 && code[0xF3A88] == 0x90);
+        uint8_t subtitle[0x100] = {};
+        field<int>(subtitle, 0x48) = field<int>(subtitle, 0x54) = 200;
+        field<int>(subtitle, 0x4C) = 270; field<int>(subtitle, 0x58) = 300;
+        field<uint16_t>(subtitle, 0x50) = 256; field<uint16_t>(subtitle, 0x5C) = 300;
+        uint8_t* hook = code + 0xF3A88 + field<int32_t>(code, 0xF3A84);
+        uint8_t* object = subtitle;
+        int kept;
+        __asm {
+            push esi
+            mov esi, object
+            mov eax, 16
+            call hook
+            mov kept, eax
+            pop esi
+        }
+        CHECK(kept == 16 && subtitle[0x34] == 16 && subtitle[0x35] == 16);
+        CHECK(field<int>(subtitle, 0x48) == 192 && field<int>(subtitle, 0x54) == 170);
+        CHECK(field<int>(subtitle, 0x4C) == 270 && field<int>(subtitle, 0x58) == 300);
+    }
     // Long text is cut at 1022 characters by the engine; it must not crash.
     p = makeText(font, std::string(500, 'a') + gb(std::wstring(900, L'字').c_str()), 400, h);
     printf("long text keeps %zu characters\n", length(p));

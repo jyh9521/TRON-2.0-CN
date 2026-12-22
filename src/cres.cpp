@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -180,6 +181,7 @@ DWORD WINAPI hookFormatMessageA(DWORD flags, LPCVOID source, DWORD id, DWORD lan
 // ---------------------------------------------------------------- imports
 
 HMODULE WINAPI hookLoadLibraryA(LPCSTR name);
+bool centreSubtitles(HMODULE shell);
 
 bool replacePointer(void** slot, void* value) {
     DWORD old;
@@ -233,20 +235,26 @@ HMODULE WINAPI hookLoadLibraryA(LPCSTR name) {
     HMODULE module = LoadLibraryA(name);
     DWORD error = GetLastError();
     // Only game modules: they import the ANSI string functions from cres.
-    if (module && GetProcAddress(module, "SetMasterDatabase")) hookImports(module);
+    if (module && GetProcAddress(module, "SetMasterDatabase")) {
+        hookImports(module);
+        centreSubtitles(module);
+    }
     SetLastError(error);
     return module;
 }
 
 // The client shell is mapped before cres, under a temporary file name.
-int hookLoadedGameModules() {
+int hookLoadedGameModules(bool& centred) {
     HMODULE modules[512];
     DWORD bytes = 0;
     if (!K32EnumProcessModules(GetCurrentProcess(), modules, sizeof modules, &bytes)) return 0;
     int count = 0;
     DWORD n = bytes / sizeof(HMODULE);
     for (DWORD i = 0; i < n && i < 512; ++i)
-        if (GetProcAddress(modules[i], "SetMasterDatabase")) count += hookImports(modules[i]);
+        if (GetProcAddress(modules[i], "SetMasterDatabase")) {
+            count += hookImports(modules[i]);
+            centred |= centreSubtitles(modules[i]);
+        }
     return count;
 }
 
@@ -325,18 +333,23 @@ const uint16_t kNoStart[] = {
 const uint16_t kNoEnd[] = {0xA3A8, 0xA1B6, 0xA1B4, 0xA1B8, 0xA1BA, 0xA1BE, 0xA1BC, 0xA1B0, 0xA1AE, '(', '[', '{', '$', 0};
 
 // 0: leave the decision to the engine, 1: a line may end before this
-// character, 2: the line has to end before it.
+// character, 2: the line has to end before it, 3: the same, but the engine
+// already noted the width of the line at the space in front.
 int __cdecl breakBefore(const uint8_t* poly, int index, int lineWidth, int glyphWidth) {
     auto text = *reinterpret_cast<const uint16_t* const*>(poly + 0x14);
     if (index <= 0 || lineWidth <= 0) return 0;
     unsigned c = text[index], p = text[index - 1];
-    if (c <= 0xFF && p <= 0xFF) return 0;
-    if (p == '\n' || p == '\r' || p == ' ') return 0;
-    if (contains(kNoStart, c) || contains(kNoEnd, p)) return 0;
     unsigned wrap = *reinterpret_cast<const unsigned*>(poly + 0x88);
     auto font = *reinterpret_cast<const uint8_t* const*>(poly + 0x20);
     int spacing = static_cast<int8_t>(font[0x1A]);
-    return wrap && static_cast<int>(wrap) < lineWidth + glyphWidth + spacing ? 2 : 1;
+    bool full = wrap && static_cast<int>(wrap) < lineWidth + glyphWidth + spacing;
+    // The engine lets the first character of a word stick out. A line wider than
+    // the text box cannot be centred: its offset would become a huge number.
+    if (p == ' ') return full ? 3 : 0;
+    if (c <= 0xFF && p <= 0xFF) return 0;
+    if (p == '\n' || p == '\r') return 0;
+    if (contains(kNoStart, c) || contains(kNoEnd, p)) return 0;
+    return full ? 2 : 1;
 }
 
 uint8_t *g_layoutContinue, *g_layoutBreak, *g_layoutNext;
@@ -354,13 +367,16 @@ __declspec(naked) void layoutHook() {
         add esp, 16
         test eax, eax
         jz original
+        cmp eax, 3
+        je noted
         mov [esp + 3Ch], edi             // width of the line if it ends here
+    noted:
         mov byte ptr [esp + 12h], 0      // inside a word
         mov byte ptr [esp + 13h], 0      // the line has a break position
         mov ebx, [esp + 14h]
         mov [esp + 1Ch], ebx             // start of the next word
         cmp eax, 2
-        je wrap
+        jae wrap
         jmp dword ptr [g_layoutNext]
     wrap:
         jmp dword ptr [g_layoutBreak]
@@ -397,6 +413,26 @@ __declspec(naked) void glyphHook() {
         fstp dword ptr [esp + 18h]
     done:
         jmp dword ptr [eax + 0CCh]
+    }
+}
+
+// The game reads the position (+48h, full screen +54h) and width (+50h, +5Ch) of
+// the subtitles from its layout, in units of 1/640 of the picture width.
+// Puts the text box in the middle. Runs in place of the two stores of the font size.
+void __cdecl centreSubtitleBox(uint8_t* subtitle) {
+    for (auto [position, width] : {std::pair<int, int>{0x48, 0x50}, {0x54, 0x5C}})
+        *reinterpret_cast<int*>(subtitle + position) = (640 - *reinterpret_cast<const uint16_t*>(subtitle + width)) / 2;
+}
+__declspec(naked) void subtitleHook() {
+    __asm {
+        mov [esi + 35h], al
+        mov [esi + 34h], al
+        pushad
+        push esi
+        call centreSubtitleBox
+        add esp, 4
+        popad
+        ret
     }
 }
 
@@ -456,6 +492,22 @@ bool hookEngine(HMODULE engine) {
            replacePointer(reinterpret_cast<void**>(at(0x58DCC0)), reinterpret_cast<void*>(hookFontWidth));
 }
 
+// The game creates its subtitles aligned to the left edge of their text box, so
+// short lines sit left of the middle in every language. Asks for centred lines.
+bool centreSubtitles(HMODULE shell) {
+    auto base = reinterpret_cast<uint8_t*>(shell);
+    static const uint8_t kFontSize[] = {0x88, 0x46, 0x35, 0x88, 0x46, 0x34, 0x8B, 0x0D};
+    static const uint8_t kCreate[] = {0xDB, 0x46, 0x18, 0x6A, 0x01, 0x8B, 0x0D};  // ..., push alignment, ...
+    uint8_t* size = base + 0xF3A83;
+    uint8_t* create = base + 0xF3AFC;
+    if (!matches(size, kFontSize, sizeof kFontSize) || !matches(create, kCreate, sizeof kCreate)) return false;
+    DWORD old;
+    if (!VirtualProtect(create, sizeof kCreate, PAGE_EXECUTE_READWRITE, &old)) return false;
+    create[4] = 3;  // 1: left, 2: right, 3: centre
+    VirtualProtect(create, sizeof kCreate, old, &old);
+    return branch(size, 6, 0xE8, subtitleHook);
+}
+
 }  // namespace
 
 extern "C" __declspec(dllexport) const char* __cdecl LocalizationState() { return g_state; }
@@ -476,7 +528,8 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     HMODULE engine = GetModuleHandleW(nullptr);
     bool font = hookEngine(engine);
     int imports = hookImports(engine);
-    imports += hookLoadedGameModules();
-    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d", font, imports);
+    bool centred = false;
+    imports += hookLoadedGameModules(centred);
+    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d", font, imports, centred);
     return TRUE;
 }
