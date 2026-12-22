@@ -2,11 +2,14 @@
 // LithTech engine to accept two-byte GB2312 text. Nothing on disk is patched;
 // every hook is installed in memory after its original bytes were checked.
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #include <psapi.h>
+#include <algorithm>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -181,7 +184,8 @@ DWORD WINAPI hookFormatMessageA(DWORD flags, LPCVOID source, DWORD id, DWORD lan
 // ---------------------------------------------------------------- imports
 
 HMODULE WINAPI hookLoadLibraryA(LPCSTR name);
-bool centreSubtitles(HMODULE shell);
+struct ShellHooks { bool subtitles, messages, prompts; };
+void hookShell(HMODULE shell, ShellHooks& done);
 
 bool replacePointer(void** slot, void* value) {
     DWORD old;
@@ -237,14 +241,15 @@ HMODULE WINAPI hookLoadLibraryA(LPCSTR name) {
     // Only game modules: they import the ANSI string functions from cres.
     if (module && GetProcAddress(module, "SetMasterDatabase")) {
         hookImports(module);
-        centreSubtitles(module);
+        ShellHooks done{};
+        hookShell(module, done);
     }
     SetLastError(error);
     return module;
 }
 
 // The client shell is mapped before cres, under a temporary file name.
-int hookLoadedGameModules(bool& centred) {
+int hookLoadedGameModules(ShellHooks& done) {
     HMODULE modules[512];
     DWORD bytes = 0;
     if (!K32EnumProcessModules(GetCurrentProcess(), modules, sizeof modules, &bytes)) return 0;
@@ -253,7 +258,7 @@ int hookLoadedGameModules(bool& centred) {
     for (DWORD i = 0; i < n && i < 512; ++i)
         if (GetProcAddress(modules[i], "SetMasterDatabase")) {
             count += hookImports(modules[i]);
-            centred |= centreSubtitles(modules[i]);
+            hookShell(modules[i], done);
         }
     return count;
 }
@@ -330,7 +335,74 @@ const uint16_t kNoStart[] = {
     0xA3AC, 0xA1A3, 0xA1A2, 0xA3BB, 0xA3BA, 0xA3BF, 0xA3A1, 0xA3A9, 0xA1B7, 0xA1B5, 0xA1B9, 0xA1BB,
     0xA1BF, 0xA1BD, 0xA1B1, 0xA1AF, 0xA1AD, 0xA1AA, 0xA3A5, 0xA1A4, ',', '.', ';', ':', '!', '?',
     ')', ']', '}', '%', '"', '\'', 0};
-const uint16_t kNoEnd[] = {0xA3A8, 0xA1B6, 0xA1B4, 0xA1B8, 0xA1BA, 0xA1BE, 0xA1BC, 0xA1B0, 0xA1AE, '(', '[', '{', '$', 0};
+const uint16_t kNoEnd[] = {0xA3A8, 0xA1B6, 0xA1B4, 0xA1B8, 0xA1BA, 0xA1BE, 0xA1BC, 0xA1B0, 0xA1AE, 0xA1A4, '(', '[', '{', '$', 0};
+
+// Little words that belong to what stands in front of them.
+const uint16_t kParticles[] = {0xB5C4, 0xC1CB, 0xC2F0, 0xC4D8, 0xB0C9, 0xC3C7, 0xD7C5, 0xB9FD, 0xB5C3, 0xB5D8, 0};  // 的了吗呢吧们着过得地
+
+// Pairs of characters inside words, sorted; made by tools/words.py.
+const uint32_t* g_pairs;
+size_t g_pairCount;
+
+void loadPairs() {
+    HRSRC found = FindResourceA(g_self, "WORDS", MAKEINTRESOURCEA(10));
+    if (!found) return;
+    g_pairs = static_cast<const uint32_t*>(LockResource(LoadResource(g_self, found)));
+    g_pairCount = g_pairs ? SizeofResource(g_self, found) / sizeof *g_pairs : 0;
+}
+
+bool insideWord(unsigned p, unsigned c) {
+    return p > 0xFF && c > 0xFF && std::binary_search(g_pairs, g_pairs + g_pairCount, p << 16 | c);
+}
+
+bool mayBreak(unsigned p, unsigned c) {
+    if (p == ' ') return c != ' ';
+    return (c > 0xFF || p > 0xFF) && c != ' ' && !contains(kNoStart, c) && !contains(kNoEnd, p) &&
+           !insideWord(p, c);
+}
+
+int glyphAdvance(const uint8_t* poly, unsigned c) {
+    auto font = *reinterpret_cast<const uint8_t* const*>(poly + 0x20);
+    const int height = *reinterpret_cast<const int*>(poly + 0x7C), own = *reinterpret_cast<const uint16_t*>(font + 0x16);
+    if (c == ' ' || own <= 0) return height / 4;
+    auto page = reinterpret_cast<const uint8_t* const* const*>(font + 0x20)[c >> 8];
+    auto glyph = page ? page[c & 0xFF] : nullptr;
+    return glyph ? *reinterpret_cast<const int16_t*>(glyph + 2) * height / own : height / 2;
+}
+
+// A paragraph that needs one more line would often leave one or two characters on it. Ends the line
+// before the last one early instead, best behind punctuation. True when the place for that is in
+// front of this character. The answer for one place does not depend on where the engine asks.
+bool endsEarly(const uint8_t* poly, int index, int lineWidth, int wrap, int spacing) {
+    constexpr int kMost = 40;
+    auto text = *reinterpret_cast<const uint16_t* const*>(poly + 0x14);
+    auto end = *reinterpret_cast<const uint16_t* const*>(poly + 0x18);
+    const int unit = *reinterpret_cast<const int*>(poly + 0x7C);
+    if (unit <= 0 || wrap < unit * 8) return false;
+    const int limit = std::min(unit * 12, wrap / 2);
+    int before[kMost], n = 0, rest = 0;
+    bool wide = false;
+    for (const uint16_t* t = text + index; t < end && *t && *t != '\n' && *t != '\r'; ++t, ++n) {
+        if (n == kMost || rest > limit) return false;
+        before[n] = rest;
+        wide |= *t > 0xFF;
+        rest += glyphAdvance(poly, *t) + spacing;
+    }
+    if (!wide || rest > limit || lineWidth + rest <= wrap) return false;
+    int best = -1, cost = 0;
+    for (int i = 0; i < n; ++i) {
+        const unsigned p = text[index + i - 1], c = text[index + i];
+        const int tail = rest - before[i];
+        if (!mayBreak(p, c) || lineWidth + before[i] > wrap || tail < unit * 3) continue;
+        int now = abs(tail - unit * 5) * 2 / unit;  // half a point for every quarter of a character
+        if (tail < unit * 4 - unit / 4) now += 4;
+        if (p == ' ' || contains(kNoStart, p)) now -= 9;
+        else if (contains(kParticles, p)) now -= 2;
+        if (contains(kParticles, c)) now += 5;
+        if (best < 0 || now < cost) { best = i; cost = now; }
+    }
+    return best == 0;
+}
 
 // 0: leave the decision to the engine, 1: a line may end before this
 // character, 2: the line has to end before it, 3: the same, but the engine
@@ -345,10 +417,10 @@ int __cdecl breakBefore(const uint8_t* poly, int index, int lineWidth, int glyph
     bool full = wrap && static_cast<int>(wrap) < lineWidth + glyphWidth + spacing;
     // The engine lets the first character of a word stick out. A line wider than
     // the text box cannot be centred: its offset would become a huge number.
-    if (p == ' ') return full ? 3 : 0;
-    if (c <= 0xFF && p <= 0xFF) return 0;
     if (p == '\n' || p == '\r') return 0;
-    if (contains(kNoStart, c) || contains(kNoEnd, p)) return 0;
+    if (!full && wrap) full = mayBreak(p, c) && endsEarly(poly, index, lineWidth, static_cast<int>(wrap), spacing);
+    if (p == ' ') return full ? 3 : 0;
+    if (!mayBreak(p, c)) return 0;
     return full ? 2 : 1;
 }
 
@@ -418,10 +490,14 @@ __declspec(naked) void glyphHook() {
 
 // The game reads the position (+48h, full screen +54h) and width (+50h, +5Ch) of
 // the subtitles from its layout, in units of 1/640 of the picture width.
-// Puts the text box in the middle. Runs in place of the two stores of the font size.
+// Puts the text box in the middle and makes it wide enough for most lines. Runs in place of the two stores of the font size.
 void __cdecl centreSubtitleBox(uint8_t* subtitle) {
-    for (auto [position, width] : {std::pair<int, int>{0x48, 0x50}, {0x54, 0x5C}})
-        *reinterpret_cast<int*>(subtitle + position) = (640 - *reinterpret_cast<const uint16_t*>(subtitle + width)) / 2;
+    constexpr uint16_t kWidth = 320;
+    for (auto [position, field] : {std::pair<int, int>{0x48, 0x50}, {0x54, 0x5C}}) {
+        auto& width = *reinterpret_cast<uint16_t*>(subtitle + field);
+        if (width < kWidth) width = kWidth;
+        *reinterpret_cast<int*>(subtitle + position) = (640 - width) / 2;
+    }
 }
 __declspec(naked) void subtitleHook() {
     __asm {
@@ -508,6 +584,70 @@ bool centreSubtitles(HMODULE shell) {
     return branch(size, 6, 0xE8, subtitleHook);
 }
 
+// The messages at the top scale with the width of the picture, but the queue turns their height back
+// with the scale of the height. On wide pictures the lines then lie too far apart and the oldest
+// ones leave the screen. Makes the queue use the scale of the width as well.
+bool alignMessages(HMODULE shell) {
+    auto base = reinterpret_cast<uint8_t*>(shell);
+    static const uint8_t kLoad[] = {0x8B, 0x48, 0x48, 0x89, 0x4C, 0x24};  // mov ecx, [eax+48h]; mov [esp+..], ecx
+    const uintptr_t sites[] = {0x153248, 0x1532B6, 0x153314, 0x153383};
+    for (uintptr_t site : sites)
+        if (!matches(base + site, kLoad, sizeof kLoad)) return false;
+    for (uintptr_t site : sites) {
+        DWORD old;
+        if (!VirtualProtect(base + site, sizeof kLoad, PAGE_EXECUTE_READWRITE, &old)) return false;
+        base[site + 2] = 0x44;
+        VirtualProtect(base + site, sizeof kLoad, old, &old);
+    }
+    FlushInstructionCache(GetCurrentProcess(), base + 0x153000, 0x400);
+    return true;
+}
+
+// The prompts at the left edge (help file, upgrade, task update, subroutine) have a fixed size in
+// pixels, made for a picture of 1280 by 720. Their size grows with the picture from there on.
+uint8_t* const* g_interface;  // scale of the picture against 640 by 480: +44h, +48h
+void __cdecl scalePrompts(uint8_t* prompts) {
+    const uint8_t* screen = *g_interface;
+    if (!screen) return;
+    const float wide = *reinterpret_cast<const float*>(screen + 0x44) / 2, tall = *reinterpret_cast<const float*>(screen + 0x48) / 1.5f;
+    const float scale = wide < tall ? wide : tall;
+    if (!(scale > 1)) return;
+    for (int field : {0x3FC, 0x400}) {
+        int& size = *reinterpret_cast<int*>(prompts + field);
+        size = static_cast<int>(size * scale + 0.5f);
+    }
+}
+// Runs in place of the store of the height, right after the width.
+__declspec(naked) void promptHook() {
+    __asm {
+        mov [esi + 400h], edx
+        pushad
+        push esi
+        call scalePrompts
+        add esp, 4
+        popad
+        ret
+    }
+}
+bool enlargePrompts(HMODULE shell) {
+    auto base = reinterpret_cast<uint8_t*>(shell);
+    static const uint8_t kWidth[] = {0x89, 0x8E, 0xFC, 0x03, 0x00, 0x00, 0x8B, 0x50, 0x04, 0x8D, 0x44, 0x24, 0x14,
+                                     0x89, 0x96, 0x00, 0x04, 0x00, 0x00};
+    static const uint8_t kScreen[] = {0x8B, 0x48, 0x44, 0x8B, 0x50, 0x48};
+    if (!matches(base + 0x33A3F, kWidth, sizeof kWidth) || !matches(base + 0x33A1D, kScreen, sizeof kScreen)) return false;
+    uint8_t* object;
+    memcpy(&object, base + 0x33A16, sizeof object);  // operand of the load in front of it
+    if (base[0x33A15] != 0xA1 || object != base + 0x271774) return false;
+    g_interface = reinterpret_cast<uint8_t* const*>(object);
+    return branch(base + 0x33A4C, 6, 0xE8, promptHook);
+}
+
+void hookShell(HMODULE shell, ShellHooks& done) {
+    done.subtitles |= centreSubtitles(shell);
+    done.messages |= alignMessages(shell);
+    done.prompts |= enlargePrompts(shell);
+}
+
 }  // namespace
 
 extern "C" __declspec(dllexport) const char* __cdecl LocalizationState() { return g_state; }
@@ -525,11 +665,13 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     HMODULE pinned;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                        reinterpret_cast<LPCWSTR>(&g_state), &pinned);
+    loadPairs();
     HMODULE engine = GetModuleHandleW(nullptr);
     bool font = hookEngine(engine);
     int imports = hookImports(engine);
-    bool centred = false;
-    imports += hookLoadedGameModules(centred);
-    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d", font, imports, centred);
+    ShellHooks shell{};
+    imports += hookLoadedGameModules(shell);
+    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d messages=%d prompts=%d words=%zu", font, imports,
+                shell.subtitles, shell.messages, shell.prompts, g_pairCount);
     return TRUE;
 }

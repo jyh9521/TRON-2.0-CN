@@ -16,6 +16,7 @@ import cres
 import font
 import lettering
 import rez
+import words
 
 ROOT = Path(__file__).resolve().parent.parent
 FONTS = "INTERFACE/FONTS/"
@@ -89,6 +90,8 @@ def build_dll(code, original, output):
             raw, more = credits(raw)
             chars |= set(more)
         items.append((kind, name, language, raw))
+    pairs = sorted(font.gb_code(a) << 16 | font.gb_code(b) for a, b in words.load())
+    items.append((10, "WORDS", 0x804, struct.pack("<%dI" % len(pairs), *pairs)))
     cres.write(code, output, items)
     return {c for c in chars if ord(c) > 0x7F and catalog.font_code(c)}
 

@@ -73,19 +73,41 @@ BOOL WINAPI TextOutHook(HDC dc, int x, int y, LPCSTR s, int n) {
     return t ? TextOutW(dc, x, y, t, lstrlenW(t)) : TextOutA(dc, x, y, s, n);
 }
 
-BOOL WINAPI TextExtentHook(HDC dc, LPCSTR s, int n, LPSIZE size) {
-    const wchar_t* t = chinese(s, n);
-    return t ? GetTextExtentPoint32W(dc, t, lstrlenW(t), size) : GetTextExtentPoint32A(dc, s, n, size);
+// The check boxes write in the semibold variant of the system's default font.
+bool isCheckBoxFont(const LOGFONTA& f) {
+    LOGFONTA gui;
+    return f.lfWeight == FW_SEMIBOLD && GetObjectA(GetStockObject(DEFAULT_GUI_FONT), sizeof gui, &gui) &&
+           !lstrcmpiA(f.lfFaceName, gui.lfFaceName);
 }
 
 HFONT WINAPI FontHook(const LOGFONTA* f) {
-    if (!f || !g_font || lstrcmpiA(f->lfFaceName, "Arial Narrow")) return CreateFontIndirectA(f);
+    if (!f || !g_font || (lstrcmpiA(f->lfFaceName, "Arial Narrow") && !isCheckBoxFont(*f))) return CreateFontIndirectA(f);
     LOGFONTW w;
     memcpy(&w, f, FIELD_OFFSET(LOGFONTA, lfFaceName));
     w.lfCharSet = GB2312_CHARSET;
     w.lfQuality = CLEARTYPE_QUALITY;
     lstrcpyW(w.lfFaceName, kFace);
     return CreateFontIndirectW(&w);
+}
+
+// A check box asks for the width of its label before it selects a font, and starts the label two
+// pixels behind the picture without counting them. Both cut off the end of the label.
+BOOL WINAPI TextExtentHook(HDC dc, LPCSTR s, int n, LPSIZE size) {
+    const wchar_t* t = chinese(s, n);
+    if (!t) return GetTextExtentPoint32A(dc, s, n, size);
+    wchar_t face[LF_FACESIZE] = L"";
+    GetTextFaceW(dc, LF_FACESIZE, face);
+    LOGFONTA f;
+    if (!g_font || !lstrcmpiW(face, kFace) || !GetObjectA(GetStockObject(DEFAULT_GUI_FONT), sizeof f, &f))
+        return GetTextExtentPoint32W(dc, t, lstrlenW(t), size);
+    f.lfWeight = FW_SEMIBOLD;
+    HFONT font = FontHook(&f);
+    HGDIOBJ old = SelectObject(dc, font);
+    const BOOL done = GetTextExtentPoint32W(dc, t, lstrlenW(t), size);
+    size->cx += 4;
+    SelectObject(dc, old);
+    DeleteObject(font);
+    return done;
 }
 
 HINSTANCE owner(HINSTANCE from, LPCSTR name) { return FindResourceA(g_self, name, MAKEINTRESOURCEA(2)) ? g_self : from; }

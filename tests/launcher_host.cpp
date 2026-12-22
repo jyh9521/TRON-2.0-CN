@@ -70,7 +70,7 @@ int main(int argc, char** argv) {
     f.lfHeight = -13;
     lstrcpyA(f.lfFaceName, "Arial Narrow");
     HFONT font = CreateFontIndirectA(&f);
-    const int width = 1000, height = 1500;
+    const int width = 1000, height = 1720;
     HWND parent = CreateWindowExA(0, "Static", "", WS_POPUP, 0, 0, width, height, nullptr, nullptr, nullptr, nullptr);
     HDC screen = GetDC(nullptr), dc = CreateCompatibleDC(screen);
     HBITMAP bitmap = CreateCompatibleBitmap(screen, width, height);
@@ -109,6 +109,32 @@ int main(int argc, char** argv) {
     }
     printf("%d lines\n", lines);
     CHECK(lines == LINES);
+
+    // Check boxes measure their label with an untouched device context, then draw it in the semibold
+    // default font, 24 pixels from the edge of a control that is 22 pixels wider than the label.
+    LOGFONTA gui{};
+    GetObjectA(GetStockObject(DEFAULT_GUI_FONT), sizeof gui, &gui);
+    gui.lfWeight = FW_SEMIBOLD;
+    HFONT bold = CreateFontIndirectA(&gui);
+    HDC fresh = CreateCompatibleDC(screen);
+    SelectObject(dc, bold);
+    y = height - 200;
+    struct { UINT id; int left, room; } const boxes[] = {  // left edge and distance to the next control
+        {37, 28, 138}, {38, 28, 138}, {39, 28, 138}, {45, 28, 138}, {44, 25, 143}, {46, 42, 260},
+        {42, 166, 140}, {41, 168, 138}, {43, 168, 138}, {54, 168, 138}, {55, 168, 138}};
+    for (auto& box : boxes) {
+        char s[256];
+        const int n = LoadStringA(GetModuleHandleW(nullptr), box.id, s, sizeof s);
+        SIZE asked{}, drawn{};
+        CHECK(n && GetTextExtentPoint32A(fresh, s, n, &asked) && GetTextExtentPoint32A(dc, s, n, &drawn));
+        printf("check box %u: %ld wide, %ld needed, %d available\n", box.id, asked.cx + 22, drawn.cx + 24, box.room);
+        CHECK(asked.cx + 22 >= drawn.cx + 24 && asked.cx + 22 <= box.room);
+        RECT clip{box.left, y, box.left + 22 + asked.cx, y + 18};
+        FrameRect(dc, &clip, static_cast<HBRUSH>(GetStockObject(GRAY_BRUSH)));
+        TextOutA(dc, box.left + 24, y, s, n);
+        y += 18;
+    }
+    DeleteDC(fresh);
     SelectObject(dc, old);
     CHECK(save(dc, bitmap, width, height, "launcher_text.bmp"));
 

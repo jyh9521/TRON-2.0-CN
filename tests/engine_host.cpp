@@ -210,6 +210,21 @@ static int resourceOrder(const char* name, char** archives, int count) {
     return 0;
 }
 
+// On its own: the compiler does not expect a call inside assembly code to change the SSE registers.
+__declspec(noinline) static int runPromptHook(uint8_t* hook, uint8_t* prompts, int tall) {
+    int kept;
+    __asm {
+        push esi
+        mov esi, prompts
+        mov edx, tall
+        mov eax, 16
+        call hook
+        mov kept, eax
+        pop esi
+    }
+    return kept;
+}
+
 int main(int argc, char** argv) {
     if (argc < 5) return 2;
     if (!GetEnvironmentVariableA("ENGINE_HOST_CHILD", nullptr, 0)) return relaunch(argv[1]);
@@ -337,9 +352,9 @@ int main(int argc, char** argv) {
     // Every subtitle, laid out the way the game does it: created empty, text, then
     // width. Each line has to sit in the middle of its box, also in a used object.
     for (int scale : {1, 3, 6}) {
-        const int wrap = 256 * scale;
+        const int wrap = 320 * scale;
         void* used = nullptr;
-        int lines = 0;
+        int lines = 0, wrapped = 0, lonely = 0, unread = 0;
         for (UINT id = 10000; id < 65535; ++id) {
             const wchar_t* line = nullptr;
             int n = LoadStringW(cres, id, reinterpret_cast<LPWSTR>(&line), 0);
@@ -360,7 +375,34 @@ int main(int argc, char** argv) {
                 auto text = field<uint16_t*>(poly, 0x14);
                 auto q = field<Quad*>(poly, 4);
                 int first = 0, count = static_cast<int>(length(poly));
-                for (int e : lineEnds(poly)) {
+                auto ends = lineEnds(poly);
+                if (!pass && ends.size() > 1) {
+                    ++wrapped;
+                    int start = ends[ends.size() - 2] + 1, shown = 0;
+                    for (int i = start; i < count; ++i) shown += text[i] > ' ';
+                    bool chinese = false;
+                    for (int i = start; i < count; ++i) chinese |= text[i] > 0xFF;
+                    if (chinese && start > 0 && text[start - 1] != '\n' && shown < 3) { ++lonely; printf("subtitle %u leaves %d characters on the last line\n", id, shown); }
+                    if (ends.size() > 2) ++unread;
+                    if (argc > 6 && scale == 1) {
+                        FILE* list = nullptr;
+                        if (!fopen_s(&list, argv[6], "ab") && list) {
+                            fprintf(list, "%u|", id);
+                            int from = 0;
+                            for (int e : ends) {
+                                for (int i = from; i <= e && i < count; ++i) {
+                                    if (text[i] > 0xFF) fputc(text[i] >> 8, list);
+                                    if (text[i] >= ' ') fputc(text[i] & 0xFF, list);
+                                }
+                                fputc('/', list);
+                                from = e + 1;
+                            }
+                            fputc('\n', list);
+                            fclose(list);
+                        }
+                    }
+                }
+                for (int e : ends) {
                     float left = 1e9f, right = -1e9f;
                     for (int i = first; i <= e && i < count; ++i)
                         if (text[i] > ' ') { left = min(left, q[i].v[0].x); right = max(right, q[i].v[1].x); }
@@ -368,24 +410,25 @@ int main(int argc, char** argv) {
                     if (right < left) continue;
                     ++lines;
                     float off = (left + right - wrap) / 2 / scale;
-                    if (left < -1 || right > wrap + 1 || off < -4 || off > 4) {
+                    if (left < -1 || right > wrap + scale || off < -4 || off > 4) {
                         ++g_failures;
                         printf("FAIL subtitle %u, scale %d: %.0f to %.0f of %d\n", id, scale, left, right, wrap);
                     }
                 }
             }
         }
-        printf("subtitles at %dx: %d lines centred\n", scale, lines);
+        printf("subtitles at %dx: %d lines centred, %d texts wrap, %d have more than two lines\n", scale, lines, wrapped, unread);
+        CHECK(lonely == 0);
         CHECK(lines > 4000);
     }
     if (shell) {
         auto code = reinterpret_cast<uint8_t*>(shell);
-        CHECK(strstr(reinterpret_cast<const char*(*)()>(GetProcAddress(cres, "LocalizationState"))(), "subtitles=1"));
+        CHECK(strstr(reinterpret_cast<const char*(*)()>(GetProcAddress(cres, "LocalizationState"))(), "subtitles=1 messages=1 prompts=1"));
         CHECK(code[0xF3B00] == 3 && code[0xF3A83] == 0xE8 && code[0xF3A88] == 0x90);
         uint8_t subtitle[0x100] = {};
         field<int>(subtitle, 0x48) = field<int>(subtitle, 0x54) = 200;
         field<int>(subtitle, 0x4C) = 270; field<int>(subtitle, 0x58) = 300;
-        field<uint16_t>(subtitle, 0x50) = 256; field<uint16_t>(subtitle, 0x5C) = 300;
+        field<uint16_t>(subtitle, 0x50) = 256; field<uint16_t>(subtitle, 0x5C) = 400;
         uint8_t* hook = code + 0xF3A88 + field<int32_t>(code, 0xF3A84);
         uint8_t* object = subtitle;
         int kept;
@@ -398,8 +441,27 @@ int main(int argc, char** argv) {
             pop esi
         }
         CHECK(kept == 16 && subtitle[0x34] == 16 && subtitle[0x35] == 16);
-        CHECK(field<int>(subtitle, 0x48) == 192 && field<int>(subtitle, 0x54) == 170);
+        CHECK(field<int>(subtitle, 0x48) == 160 && field<int>(subtitle, 0x54) == 120);
+        CHECK(field<uint16_t>(subtitle, 0x50) == 320 && field<uint16_t>(subtitle, 0x5C) == 400);
         CHECK(field<int>(subtitle, 0x4C) == 270 && field<int>(subtitle, 0x58) == 300);
+
+        for (int site : {0x153248, 0x1532B6, 0x153314, 0x153383}) CHECK(code[site] == 0x8B && code[site + 1] == 0x48 && code[site + 2] == 0x44);
+
+        static uint8_t screen[0x100], prompts[0x500];
+        *reinterpret_cast<uint8_t**>(code + 0x271774) = screen;
+        hook = code + 0x33A51 + field<int32_t>(code, 0x33A4D);
+        CHECK(code[0x33A4C] == 0xE8 && code[0x33A51] == 0x90);
+        struct { int width, height, wide, tall; } const pictures[] = {
+            {3840, 2160, 390, 195}, {1920, 1080, 195, 98}, {1280, 720, 130, 65}, {800, 600, 130, 65}, {3440, 1440, 260, 130}};
+        for (auto& picture : pictures) {
+            field<float>(screen, 0x44) = picture.width / 640.f;
+            field<float>(screen, 0x48) = picture.height / 480.f;
+            field<int>(prompts, 0x3FC) = 130;
+            field<int>(prompts, 0x400) = 0;
+            kept = runPromptHook(hook, prompts, 65);
+            const int wide = field<int>(prompts, 0x3FC), tall = field<int>(prompts, 0x400);
+            if (kept != 16 || wide != picture.wide || tall != picture.tall) { ++g_failures; printf("FAIL prompts at %dx%d: %dx%d, eax %d\n", picture.width, picture.height, wide, tall, kept); }
+        }
     }
     // Long text is cut at 1022 characters by the engine; it must not crash.
     p = makeText(font, std::string(500, 'a') + gb(std::wstring(900, L'字').c_str()), 400, h);
