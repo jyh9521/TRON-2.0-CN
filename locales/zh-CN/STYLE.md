@@ -15,7 +15,7 @@
 | Jet Bradley、Jethro | 杰特·布拉德利、杰思罗 |
 | Alan Bradley、Lora | 艾伦·布拉德利、罗拉 |
 | Kevin Flynn | 凯文·弗林 |
-| Thorne | 索恩 |
+| Thorne、J.D. Thorne | 索恩、J.D. 索恩 |
 | Seth Crown III | 赛斯·克朗三世 |
 | Esmond Baza | 埃斯蒙德·巴扎 |
 | Eva Popoff | 伊娃·波波夫 |
@@ -47,6 +47,7 @@ Ma3a、I-No、ROMie、TRON、z-Lot、ICP、fCon、ENCOM 不译。
 | Resource Hog、DataWraith | 资源吞噬者、数据幽灵 |
 | Seeker、Finder | 搜寻者、探查者 |
 | Recognizer | 识别者 |
+| ICP Regular、Shield、Launcher | 卫兵、盾兵、发射兵 |
 | bad block | 坏块 |
 | exit port | 出口端口 |
 | data stream | 数据流 |
