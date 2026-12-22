@@ -899,6 +899,17 @@ bool raiseTitle(uint8_t* base) {
     return matches(site, expected, sizeof expected) && usesNumber(site, &g_titleLift);
 }
 
+// The line on both sides of the word for tasks: its middle moves from one unit below the middle of the
+// text line to one unit above it, where the middle of Chinese characters is.
+const float g_lineLift = 3;
+bool raiseLine(uint8_t* base) {
+    uint8_t* site = base + 0x360D8;
+    const uint8_t* lift = base + 0x1E938C;
+    uint8_t expected[6] = {0xD8, 0x25};  // fsub dword ptr [1.0]
+    memcpy(expected + 2, &lift, 4);
+    return matches(site, expected, sizeof expected) && usesNumber(site, &g_lineLift);
+}
+
 // Points a five-byte call to another function.
 bool redirect(uint8_t* site, void* target) {
     return branch(site, 5, 0xE8, reinterpret_cast<void (*)()>(target));
@@ -953,7 +964,7 @@ bool enlargeElements(HMODULE shell) {
     for (auto& c : calls)
         if (!callsTo(base + c.site, base + c.target)) return false;
 
-    if (!enlargeMark(base) || !raiseTitle(base)) return false;
+    if (!enlargeMark(base) || !raiseTitle(base) || !raiseLine(base)) return false;
     Entries entries;
     auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
     const IMAGE_SECTION_HEADER* text = IMAGE_FIRST_SECTION(nt);

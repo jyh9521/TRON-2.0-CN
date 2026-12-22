@@ -484,17 +484,52 @@ def _display():
 _display()
 
 
+def spread(pixels, seen):
+    """Give all other pixels the colour of the nearest seen one."""
+    _, nearest = cv2.distanceTransformWithLabels((~seen).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    colors = np.zeros((nearest.max() + 1, 3), np.uint8)
+    colors[nearest[seen]] = pixels[seen][:, :3]
+    pixels[~seen, :3] = colors[nearest[~seen]]
+
+
 @picture(*ENLARGED)
 def display(name, image):
+    """Invisible pixels are often black and would darken the edges, so they take the nearest visible colour.
+
+    Parts that do not touch are enlarged one by one: a neighbour one pixel away would colour the edge.
+    """
+    k = ENLARGED[name]
     pixels = np.array(image.convert("RGBA"))
     seen = pixels[..., 3] > 0
-    if seen.any() and not seen.all():
-        # Invisible pixels are often black: give them the colour of the nearest visible one, or the edges turn dark.
-        _, nearest = cv2.distanceTransformWithLabels((~seen).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
-        colors = np.zeros((nearest.max() + 1, 3), np.uint8)
-        colors[nearest[seen]] = pixels[seen][:, :3]
-        pixels[~seen, :3] = colors[nearest[~seen]]
-    return Image.fromarray(enlarge(pixels, ENLARGED[name]))
+    if not seen.any() or seen.all():
+        return Image.fromarray(enlarge(pixels, k))
+    count, part = cv2.connectedComponents(seen.astype(np.uint8), connectivity=8)
+    whole = pixels.copy()
+    spread(whole, seen)
+    out = enlarge(whole, k)
+    out[..., 3] = 0
+    for i in range(1, count):
+        alone = pixels.copy()
+        alone[part != i, 3] = 0
+        spread(alone, part == i)
+        alone = enlarge(alone, k)
+        over = alone[..., 3] > out[..., 3]
+        out[over] = alone[over]
+    if name == DISPLAY + "HUD":
+        open_line(out, k)
+    return Image.fromarray(out)
+
+
+def open_line(array, k):
+    """The line between objectives and tasks runs behind the word in its middle: leave room for two characters.
+
+    It is 137 pixels long here and 200 units on the display, where the word is 40 units wide.
+    """
+    left, right, middle = 117, 254, 185.5
+    x = (np.arange(left * k, right * k) + 0.5) / k
+    share = np.clip((np.abs(x - middle) - 19) / 5, 0, 1)
+    band = array[14 * k:int(17.5 * k), left * k:right * k, 3]
+    band[:] = (band * share).round().astype(np.uint8)
 
 
 def scan(image, mask, color):

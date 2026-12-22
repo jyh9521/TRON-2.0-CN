@@ -370,6 +370,20 @@ static void testObjectives(uint8_t* code, HMODULE cres, void* font) {
     field<void*>(panel, 0x1740) = objective; field<void*>(panel, 0x1768) = task;
     field<int>(panel, 0x1C) = field<int>(panel, 0x24) = 1;
     auto place = reinterpret_cast<void(__fastcall*)(void*)>(code + 0x35D60);
+    // The line has a hole from 19 of its 137 picture units left of the middle to 19 right of it, and the
+    // word must stand in it with room on both sides, at the same height.
+    float leftRoom = 0, rightRoom = 0, offMiddle = 0;
+    auto wordTouches = [&] {
+        struct Plain { struct { float x, y, z, u, v; } v[4]; uint32_t color; };  // one colour for all corners
+        const Plain& line = field<Plain>(panel, 0x16E4);
+        const float unit = (line.v[1].x - line.v[0].x) / 137, middle = line.v[0].x + 68.5f * unit;
+        const Quad* word = field<Quad*>(divider, 4);
+        const size_t n = length(divider);
+        leftRoom = word[0].v[0].x - (middle - 19 * unit);
+        rightRoom = middle + 19 * unit - word[n - 1].v[1].x;
+        offMiddle = (line.v[0].y + line.v[2].y) / 2 - (top(divider) + 24 * 0.465f);
+        return leftRoom < 3 || rightRoom < 3 || std::fabs(offMiddle) > 1;
+    };
     int texts = 0, wrapped = 0, wrong = 0;
     for (UINT id = 1; id < 65535; ++id) {
         const wchar_t* line = nullptr;
@@ -387,12 +401,13 @@ static void testObjectives(uint8_t* code, HMODULE cres, void* font) {
         const float inkTop = top(title) + 28 * 0.10f, inkBottom = top(title) + 28 * 0.83f;
         if (bottom(title) > top(objective) || bottom(objective) > top(divider) || bottom(divider) > top(task) ||
             bottom(task) > field<int>(panel, 0x2818 + 8) + field<int>(panel, 0x2818 + 0x10) ||
-            inkTop < bar + 1 || inkBottom > bar + 25) {
+            inkTop < bar + 1 || inkBottom > bar + 25 || wordTouches()) {
             if (!wrong++) printf("FAIL objectives, text %u: title %g to %g, bar %g, objective %g to %g, divider %g to %g, task %g to %g\n", id, top(title),
                                  bottom(title), bar, top(objective), bottom(objective), top(divider), bottom(divider), top(task), bottom(task));
         }
     }
     g_failures += wrong;
+    printf("divider: %g and %g units free beside the word, line %g below its middle\n", leftRoom, rightRoom, offMiddle);
     printf("objectives: %d texts placed, %d on two or more lines, %d wrong\n", texts, wrapped, wrong);
     CHECK(texts > 2000 && wrapped > 500);
 }
