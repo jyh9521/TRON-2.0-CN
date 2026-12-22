@@ -19,6 +19,8 @@
 
 非官方补丁必须装在 Killer App Mod 之前，装好 Killer App Mod 后不要再装它。
 
+Killer App Mod 的安装窗口如果在文件复制完后没有响应，先不要结束它。退出 Wallpaper Engine 后，安装会自行继续。
+
 汉化只在 `Custom\Mods\Retail` 里添加 `Tron2_zh-CN.rez` 和一份安装记录，不改动游戏和补丁的任何文件。卸载时再次运行安装程序，点“卸载”。
 
 ## 汉化范围
