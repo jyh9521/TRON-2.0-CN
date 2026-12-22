@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <psapi.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -853,6 +854,16 @@ __declspec(naked) void crosshairHook() {
         jmp dword ptr [g_crosshairMethod]
     }
 }
+// Lets a six-byte "fmul dword ptr [address]" use another number.
+bool usesNumber(uint8_t* site, const float* number) {
+    DWORD old;
+    if (!VirtualProtect(site, 6, PAGE_EXECUTE_READWRITE, &old)) return false;
+    memcpy(site + 2, &number, 4);
+    VirtualProtect(site, 6, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), site, 6);
+    return true;
+}
+
 bool enlargeMark(uint8_t* base) {
     const uintptr_t sites[] = {0x25AFF, 0x25B09};
     uint8_t expected[6] = {0xD8, 0x0D};  // fmul dword ptr [32.0]
@@ -860,20 +871,22 @@ bool enlargeMark(uint8_t* base) {
     memcpy(expected + 2, &size, 4);
     for (uintptr_t site : sites)
         if (!matches(base + site, expected, sizeof expected)) return false;
-    const float* own = &g_markSize;
-    for (uintptr_t site : sites) {
-        DWORD old;
-        if (!VirtualProtect(base + site, sizeof expected, PAGE_EXECUTE_READWRITE, &old)) return false;
-        memcpy(base + site + 2, &own, 4);
-        VirtualProtect(base + site, sizeof expected, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), base + site, sizeof expected);
-    }
+    for (uintptr_t site : sites)
+        if (!usesNumber(base + site, &g_markSize)) return false;
     return true;
 }
 
 // Points a five-byte call to another function.
 bool redirect(uint8_t* site, void* target) {
     return branch(site, 5, 0xE8, reinterpret_cast<void (*)()>(target));
+}
+
+bool callsTo(const uint8_t* site, const uint8_t* target) {
+    static const uint8_t kCall[] = {0xE8};
+    if (!matches(site, kCall, 1)) return false;
+    int32_t distance;
+    memcpy(&distance, site + 1, 4);
+    return site + 5 + distance == target;
 }
 
 bool enlargeElements(HMODULE shell) {
@@ -914,13 +927,8 @@ bool enlargeElements(HMODULE shell) {
     auto slot = [&](uint32_t table, int i) { return reinterpret_cast<uint8_t**>(base + table) + i; };
     for (auto& p : parts)
         if (!matches(base + p.table, base + p.table, 0) || *slot(p.table, 4) != base + p.draw || *slot(p.table, 5) != base + p.update) return false;
-    for (auto& c : calls) {
-        int32_t distance;
-        static const uint8_t kCall[] = {0xE8};
-        if (!matches(base + c.site, kCall, 1)) return false;
-        memcpy(&distance, base + c.site + 1, 4);
-        if (base + c.site + 5 + distance != base + c.target) return false;
-    }
+    for (auto& c : calls)
+        if (!callsTo(base + c.site, base + c.target)) return false;
 
     if (!enlargeMark(base)) return false;
     Entries entries;
@@ -958,11 +966,176 @@ bool enlargeElements(HMODULE shell) {
     return true;
 }
 
+// The upgrade screen is a 3D scene. Its size follows the picture height, but the areas that react to
+// the mouse follow the width, so on a wide picture they are up to a third too large. The areas are
+// brought to the scene here. The view angles give the size of one layout unit on the screen.
+namespace upgrade {
+uint8_t* g_shell;
+
+struct View { float middleX, middleY, x, y, wide; };  // x, y: pixels per unit; wide: x against the width
+View view() {
+    const uint8_t* screen = *g_interface;
+    const float width = static_cast<float>(*reinterpret_cast<const int*>(screen + 0x4C));
+    const float height = static_cast<float>(*reinterpret_cast<const int*>(screen + 0x50));
+    auto read = reinterpret_cast<float(__thiscall*)(void*, float)>(g_shell + 0x0C5EF0);
+    auto focal = [&](uint32_t variable, float usual, float size) {
+        float angle = read(g_shell + variable, usual);
+        if (!(angle > 10 && angle < 170)) angle = usual;
+        return size / 2 / tanf(angle * 3.14159265f / 360) / 320;
+    };
+    View v = {width / 2, height / 2, focal(0x271B50, 90, width), focal(0x271B44, 75, height), 1};
+    if (width > 0) v.wide = v.x / (width / 640);
+    return v;
+}
+
+template <class T> T& at(void* object, uint32_t offset) { return *reinterpret_cast<T*>(static_cast<uint8_t*>(object) + offset); }
+
+// Rings of 24 cells: centre +3Ch, radii +4Ch and +50h, radii in units +6Ch and +70h.
+int __fastcall placeRing(void* ring, void*, int x, int y, float inner, float outer, int cells) {
+    const float wide = view().wide;
+    int r = reinterpret_cast<int(__thiscall*)(void*, int, int, float, float, int)>(g_shell + 0x01BE0)(ring, x, y, inner * wide, outer * wide, cells);
+    at<float>(ring, 0x6C) = inner;
+    at<float>(ring, 0x70) = outer;
+    return r;
+}
+void __fastcall replaceRing(void* ring) {
+    const float wide = view().wide, inner = at<float>(ring, 0x6C), outer = at<float>(ring, 0x70);
+    at<float>(ring, 0x6C) = inner * wide;
+    at<float>(ring, 0x70) = outer * wide;
+    reinterpret_cast<void(__thiscall*)(void*)>(g_shell + 0x01CD0)(ring);
+    at<float>(ring, 0x6C) = inner;
+    at<float>(ring, 0x70) = outer;
+}
+// The rings in the scene reach further out than the areas do: 166 to 177 units, 226 to 238 units.
+int __fastcall hitRing(void* ring, void*, int x, int y) {
+    const View v = view();
+    const float inner = at<float>(ring, 0x4C), outer = at<float>(ring, 0x50), units = at<float>(ring, 0x70);
+    at<float>(ring, 0x4C) = at<float>(ring, 0x6C) * v.x;
+    at<float>(ring, 0x50) = (units == 166 ? 177 : units == 226 ? 238 : units) * v.x;
+    const int middle = at<int>(ring, 0x40);
+    y = middle + static_cast<int>(lroundf((y - middle) * v.x / v.y));
+    int r = reinterpret_cast<int(__thiscall*)(void*, int, int)>(g_shell + 0x02470)(ring, x, y);
+    at<float>(ring, 0x4C) = inner;
+    at<float>(ring, 0x50) = outer;
+    return r;
+}
+// The name of a ring, written along its curve.
+void __cdecl drawName(void* text, int x, int y, float radius, float angle, int upright, int side) {
+    reinterpret_cast<void(__cdecl*)(void*, int, int, float, float, int, int)>(g_shell + 0x51D10)(text, x, y, radius * view().wide, angle, upright, side);
+}
+// Marks on both sides of the ratings: centre +8, rows +10h to +14h, radii +18h and +1Ch.
+void __fastcall placeMarks(void* marks) {
+    reinterpret_cast<void(__thiscall*)(void*)>(g_shell + 0x52E60)(marks);
+    const View v = view();
+    at<int>(marks, 0x08) = static_cast<int>(v.middleX);
+    at<int>(marks, 0x0C) = static_cast<int>(v.middleY);
+    at<int>(marks, 0x10) = static_cast<int>(v.middleY - 58 * v.y);
+    at<int>(marks, 0x14) = static_cast<int>(v.middleY + 60 * v.y);
+    at<float>(marks, 0x18) = 107 * v.x;
+    at<float>(marks, 0x1C) = 119 * v.x;
+}
+// The three round buttons: data +4, centre +10h, half size +18h. In the scene they are a little
+// larger and further out than their data say.
+void fitButton(void* button) {
+    uint8_t* data = at<uint8_t*>(button, 4);
+    if (!data || !at<int>(button, 0x18)) return;
+    const View v = view();
+    constexpr float kScene = 1.045f;
+    at<int>(button, 0x10) = static_cast<int>(lroundf(v.middleX + (at<int>(data, 0x48) - 320) * v.x * kScene));
+    at<int>(button, 0x14) = static_cast<int>(lroundf(v.middleY + (at<int>(data, 0x4C) - 240) * v.y * kScene));
+    at<int>(button, 0x18) = static_cast<int>(lroundf(at<int>(data, 0x50) * v.x * kScene));
+}
+int __fastcall makeButton(void* button, void*, void* data) {
+    int r = reinterpret_cast<int(__thiscall*)(void*, void*)>(g_shell + 0x521A0)(button, data);
+    fitButton(button);
+    return r;
+}
+void __fastcall placeButton(void* button) {
+    reinterpret_cast<void(__thiscall*)(void*)>(g_shell + 0x52480)(button);
+    fitButton(button);
+}
+// The optimizer in the middle: rectangle +0Ch to +18h.
+void __fastcall placeOptimizer(void* optimizer) {
+    reinterpret_cast<void(__thiscall*)(void*)>(g_shell + 0x518A0)(optimizer);
+    if (!at<uint8_t>(optimizer, 0)) return;
+    const View v = view();
+    for (uint32_t side : {0x0Cu, 0x14u})
+        at<int>(optimizer, side) = static_cast<int>(lroundf(v.middleX + (at<int>(optimizer, side) - v.middleX) * v.wide));
+}
+
+// The panel with two subroutines to choose from is enlarged, so it knows other coordinates.
+int __fastcall overPanel(void* panel, void*, int x, int y) {
+    const float scale = pictureScale(*g_interface);
+    return reinterpret_cast<int(__thiscall*)(void*, int, int)>(g_shell + 0x1F9E0)(panel, static_cast<int>(x / scale), static_cast<int>(y / scale));
+}
+int __fastcall clickPanel(void* panel, void*, int x, int y) {
+    const float scale = pictureScale(*g_interface);
+    return reinterpret_cast<int(__thiscall*)(void*, int, int)>(g_shell + 0x1FA70)(panel, static_cast<int>(x / scale), static_cast<int>(y / scale));
+}
+
+// The names of the ratings stand between two bars. Chinese characters are as high as the whole line,
+// so they are a little smaller and start higher than the English names.
+const float g_nameSize = 14;
+int __cdecl nameLift() { return static_cast<int>(*reinterpret_cast<const int*>(*g_interface + 0x50) / 192.0f + 0.5f); }
+__declspec(naked) void nameBottom() {  // mov eax, [esi+48Ch]
+    __asm {
+        push ecx
+        push edx
+        call nameLift
+        pop edx
+        pop ecx
+        neg eax
+        add eax, [esi + 48Ch]
+        ret
+    }
+}
+
+bool fit(HMODULE shell) {
+    g_shell = reinterpret_cast<uint8_t*>(shell);
+    struct { uint32_t site, target; void* own; } const calls[] = {
+        {0x0849BC, 0x01BE0, reinterpret_cast<void*>(placeRing)}, {0x09A050, 0x01BE0, reinterpret_cast<void*>(placeRing)},
+        {0x0889EB, 0x01CD0, reinterpret_cast<void*>(replaceRing)}, {0x00224E, 0x02470, reinterpret_cast<void*>(hitRing)},
+        {0x09A24D, 0x51D10, reinterpret_cast<void*>(drawName)},
+        {0x052E18, 0x52E60, reinterpret_cast<void*>(placeMarks)}, {0x088A34, 0x52E60, reinterpret_cast<void*>(placeMarks)},
+        {0x087071, 0x521A0, reinterpret_cast<void*>(makeButton)}, {0x088A4D, 0x52480, reinterpret_cast<void*>(placeButton)},
+        {0x051891, 0x518A0, reinterpret_cast<void*>(placeOptimizer)}, {0x088A67, 0x518A0, reinterpret_cast<void*>(placeOptimizer)},
+        {0x086646, 0x1F9E0, reinterpret_cast<void*>(overPanel)}, {0x0A8536, 0x1F9E0, reinterpret_cast<void*>(overPanel)},
+        {0x087ED7, 0x1FA70, reinterpret_cast<void*>(clickPanel)}, {0x0A8567, 0x1FA70, reinterpret_cast<void*>(clickPanel)},
+    };
+    static const uint8_t kJump[] = {0xE9}, kBottom[] = {0x8B, 0x86, 0x8C, 0x04, 0x00, 0x00};
+    for (auto& c : calls)
+        if (!callsTo(g_shell + c.site, g_shell + c.target)) return false;
+    // The three name rings are placed again by a jump instead of a call.
+    int32_t distance;
+    if (!matches(g_shell + 0x9A273, kJump, 1)) return false;
+    memcpy(&distance, g_shell + 0x9A274, 4);
+    if (g_shell + 0x9A278 + distance != g_shell + 0x01CD0) return false;
+    struct { uint32_t site, size; } const sizes[] = {{0x53D43, 0x1EAB5C}, {0x53AA3, 0x1EAB58}};
+    for (auto& t : sizes) {
+        uint8_t expected[6] = {0xD8, 0x0D};  // fmul dword ptr [size]
+        const uint8_t* size = g_shell + t.size;
+        memcpy(expected + 2, &size, 4);
+        if (!matches(g_shell + t.site, expected, sizeof expected)) return false;
+    }
+    for (uint32_t site : {0x53E0Fu, 0x53AD5u})
+        if (!matches(g_shell + site, kBottom, sizeof kBottom)) return false;
+
+    for (auto& c : calls)
+        if (!redirect(g_shell + c.site, c.own)) return false;
+    if (!branch(g_shell + 0x9A273, 5, 0xE9, reinterpret_cast<void (*)()>(replaceRing))) return false;
+    for (auto& t : sizes)
+        if (!usesNumber(g_shell + t.site, &g_nameSize)) return false;
+    for (uint32_t site : {0x53E0Fu, 0x53AD5u})
+        if (!branch(g_shell + site, 6, 0xE8, nameBottom)) return false;
+    return true;
+}
+}  // namespace upgrade
+
 void hookShell(HMODULE shell, ShellHooks& done) {
     done.subtitles |= centreSubtitles(shell);
     done.messages |= alignMessages(shell);
     done.prompts |= enlargePrompts(shell);
-    done.elements |= g_drawing && enlargeElements(shell);
+    done.elements |= g_drawing && enlargeElements(shell) && upgrade::fit(shell);
 }
 
 }  // namespace

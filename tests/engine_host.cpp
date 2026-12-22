@@ -339,6 +339,128 @@ static void testElements(uint8_t* code) {
     printf("enlarged parts: %zu pictures\n", _countof(pictures));
 }
 
+// The upgrade screen: what is under the mouse has to be what is drawn there. The scene shows one unit
+// as (half the picture / tan(half the view angle)) / 320 pixels.
+static float g_angles[2];
+static float __fastcall readVariable(void*, void*, uint32_t which) { return g_angles[which - 1]; }
+template <class F> static F called(uint8_t* code, uint32_t site) {
+    CHECK(code[site] == 0xE8 || code[site] == 0xE9);
+    return reinterpret_cast<F>(code + site + 5 + field<int32_t>(code, site + 1));
+}
+static int __fastcall setColour(void*, void*, uint32_t) { return 0; }
+static void testUpgradeScreen(uint8_t* code) {
+    static uint8_t screen[0x100], rings[2][0x200], button[0x500], data[0x200], marks[0x200], panel[0x800];
+    static void* engineTable[0xAC / 4];
+    static void* engine = engineTable;
+    engineTable[0xA8 / 4] = reinterpret_cast<void*>(readVariable);
+    static void* titleTable[8];
+    static void* title = titleTable;
+    titleTable[7] = reinterpret_cast<void*>(setColour);
+    field<void**>(panel, 0x768) = field<void**>(panel, 0x76C) = &title;
+    uint8_t* const before = field<uint8_t*>(code, 0x271774);
+    field<uint8_t*>(code, 0x271774) = screen;
+    for (uint32_t i = 0; i < 2; ++i) {
+        uint8_t* variable = code + (i ? 0x271B44 : 0x271B50);
+        field<uint32_t>(variable, 0) = i + 1;
+        field<void**>(variable, 4) = &engine;
+    }
+    typedef int(__thiscall* Place)(void*, int, int, float, float, int);
+    typedef int(__thiscall* Point)(void*, int, int);
+    typedef void(__thiscall* Plain)(void*);
+    struct { int width, height; float angle; } const pictures[] = {
+        {640, 480, 90}, {1600, 1200, 90}, {1280, 800, 100.4f}, {1920, 1080, 106}, {2560, 1440, 106}, {3840, 2160, 106}, {3840, 2160, 90}, {3440, 1440, 121}};
+    int points = 0;
+    for (auto& p : pictures) {
+        field<float>(screen, 0x44) = p.width / 640.f;
+        field<float>(screen, 0x48) = p.height / 480.f;
+        field<int>(screen, 0x4C) = p.width;
+        field<int>(screen, 0x50) = p.height;
+        g_angles[0] = p.angle;
+        g_angles[1] = 75;
+        const float half = 3.14159265f / 360, ux = p.width / 2.f / tanf(p.angle * half) / 320, uy = p.height / 2.f / tanf(75 * half) / 320;
+        const float mx = p.width / 2.f, my = p.height / 2.f;
+        struct { uint32_t site; float inner, outer, seen; } const kinds[] = {{0x849BC, 118, 166, 177}, {0x9A050, 178, 226, 238}};
+        for (int k = 0; k < 2; ++k) {
+            uint8_t* ring = rings[k];
+            auto& kind = kinds[k];
+            memset(ring, 0, sizeof rings[k]);
+            called<Place>(code, kind.site)(ring, 320, 240, kind.inner, kind.outer, 24);
+            for (int again = 0; again < 2; ++again) {
+                CHECK(abs(field<int>(ring, 0x3C) - p.width / 2) <= 1 && abs(field<int>(ring, 0x40) - p.height / 2) <= 1);  // the game cuts fractions
+                CHECK(fabsf(field<float>(ring, 0x4C) - kind.inner * ux) < 0.1f && fabsf(field<float>(ring, 0x50) - kind.outer * ux) < 0.1f);
+                called<Plain>(code, again ? 0x9A273 : 0x889EB)(ring);  // the picture has changed
+            }
+            field<int>(ring, 0x5C) = -1;
+            for (int degrees = 5; degrees < 360; degrees += 30)
+                for (float r : {kind.inner - 4, kind.inner + 4, 0.5f * (kind.inner + kind.seen), kind.seen - 4, kind.seen + 4}) {
+                    const float a = degrees * 2 * half;
+                    called<Point>(code, 0x224E)(ring, static_cast<int>(mx + r * ux * cosf(a)), static_cast<int>(my - r * uy * sinf(a)));
+                    CHECK((ring[0x65] != 0) == (r > kind.inner && r < kind.seen));
+                    if (ring[0x65]) CHECK(fabsf(field<float>(ring, 0x20) - a) < 0.02f);
+                    ++points;
+                }
+        }
+        // The round buttons as their data give them; in the scene 1.045 times as far out.
+        for (auto& c : {std::pair<int, int>{146, 140}, {491, 140}, {320, 439}}) {
+            memset(button, 0, sizeof button);
+            field<int>(data, 0x48) = c.first;
+            field<int>(data, 0x4C) = c.second;
+            field<int>(data, 0x50) = 24;
+            data[0x2C] = 1;
+            field<uint8_t*>(button, 4) = data;
+            called<Plain>(code, 0x88A4D)(button);
+            CHECK(fabsf(field<int>(button, 0x10) - (mx + (c.first - 320) * ux * 1.045f)) <= 1);
+            CHECK(fabsf(field<int>(button, 0x14) - (my + (c.second - 240) * uy * 1.045f)) <= 1);
+            CHECK(fabsf(field<int>(button, 0x18) - 24 * ux * 1.045f) <= 1);
+            data[0x2C] = 0;  // not available: no area at all
+            called<Plain>(code, 0x88A4D)(button);
+            CHECK(field<int>(button, 0x10) == 0 && field<int>(button, 0x18) == 0);
+        }
+        called<Plain>(code, 0x88A34)(marks);
+        marks[0] = 1;
+        for (float r : {-124.f, -113.f, -100.f, 100.f, 113.f, 124.f}) {
+            reinterpret_cast<Point>(code + 0x53040)(marks, static_cast<int>(mx + r * ux), static_cast<int>(my));
+            CHECK((marks[3] != 0) == (fabsf(r) == 113));
+        }
+        // The enlarged panel: it knows its rectangles in the picture it sees.
+        const float scale = (std::max)(1.f, (std::min)(p.width / 1280.f, p.height / 720.f));
+        const int r[] = {200, 150, 400, 500, 450, 150, 650, 500};
+        memcpy(panel + 0x0C, r, sizeof r);
+        panel[9] = 1;
+        for (uint32_t site : {0x86646u, 0xA8536u, 0x87ED7u, 0xA8567u})
+            for (int x : {190, 210, 390, 410, 440, 460, 640, 660}) {
+                called<Point>(code, site)(panel, static_cast<int>(x * scale), static_cast<int>(300 * scale));
+                CHECK((panel[0xA] != 0) == (x > 200 && x < 400) && (panel[0xB] != 0) == (x > 450 && x < 650));
+                ++points;
+            }
+    }
+    CHECK(**reinterpret_cast<float**>(code + 0x53D45) == 14 && **reinterpret_cast<float**>(code + 0x53AA5) == 14);
+    // mov eax, [esi+48Ch] now calls a function that keeps the other registers.
+    for (uint32_t site : {0x53E0Fu, 0x53AD5u}) {
+        field<int>(button, 0x48C) = 873;
+        field<int>(screen, 0x50) = 2160;
+        void* own = called<void*>(code, site);
+        int bottom, c, d;
+        uint8_t* object = button;
+        __asm {
+            push esi
+            mov esi, object
+            mov ecx, 11h
+            mov edx, 22h
+            call own
+            mov bottom, eax
+            mov c, ecx
+            mov d, edx
+            pop esi
+        }
+        CHECK(bottom == 862 && c == 0x11 && d == 0x22 && code[site + 5] == 0x90);
+    }
+    memset(code + 0x271B44, 0, 8);
+    memset(code + 0x271B50, 0, 8);
+    field<uint8_t*>(code, 0x271774) = before;
+    printf("upgrade screen: %d mouse positions\n", points);
+}
+
 int main(int argc, char** argv) {
     if (argc < 5) return 2;
     if (!GetEnvironmentVariableA("ENGINE_HOST_CHILD", nullptr, 0)) return relaunch(argv[1]);
@@ -579,6 +701,7 @@ int main(int argc, char** argv) {
     }
     AddVectoredExceptionHandler(1, crashed);
     if (shell) testElements(reinterpret_cast<uint8_t*>(shell));
+    if (shell) testUpgradeScreen(reinterpret_cast<uint8_t*>(shell));
     // Long text is cut at 1022 characters by the engine; it must not crash.
     p = makeText(font, std::string(500, 'a') + gb(std::wstring(900, L'字').c_str()), 400, h);
     printf("long text keeps %zu characters\n", length(p));
