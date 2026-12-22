@@ -343,6 +343,60 @@ static void testElements(uint8_t* code) {
 // as (half the picture / tan(half the view angle)) / 320 pixels.
 static float g_angles[2];
 static float __fastcall readVariable(void*, void*, uint32_t which) { return g_angles[which - 1]; }
+// The objectives panel, placed by the game's own code: objectives, a line with the word for tasks, tasks.
+// Every text of the game takes the place of an objective and of a task; nothing may touch its neighbour.
+static void testObjectives(uint8_t* code, HMODULE cres, void* font) {
+    static uint8_t panel[0x3000];
+    const int values[][2] = {{0x2C, 10}, {0x30, 250}, {0x34, 250}, {0x38, 480}, {0x54, 8}, {0x74, 42},
+                             {0x2438, 13}, {0x243C, 5}, {0x2440, 15}, {0x2444, 11}, {0x2850, 4}, {0x2854, 26}, {0x2858, 15}, {0x285C, 4}};
+    for (auto& v : values) field<int>(panel, v[0]) = v[1];
+    const int frame[9][4] = {{1, 128, 4, 153}, {6, 128, 101, 153}, {103, 128, 115, 153}, {1, 155, 4, 158}, {}, {},
+                             {1, 160, 4, 163}, {6, 160, 101, 163}, {103, 160, 115, 163}};
+    memcpy(panel + 0x564, frame, sizeof frame);
+    field<int>(g_screen, 0x50) = 720;
+    auto create = [&](const wchar_t* t, int size) { void* p = makeText(font, gb(t), 0, size); method<int>(p, 0x7C / 4, size); return p; };
+    auto top = [](void* p) {
+        float y = 1e9f;
+        for (size_t i = 0; i < length(p); ++i) if (field<uint16_t*>(p, 0x14)[i] > ' ') y = (std::min)(y, field<Quad*>(p, 4)[i].v[0].y);
+        return y;
+    };
+    auto bottom = [](void* p) {
+        float y = -1e9f;
+        for (size_t i = 0; i < length(p); ++i) if (field<uint16_t*>(p, 0x14)[i] > ' ') y = (std::max)(y, field<Quad*>(p, 4)[i].v[2].y);
+        return y;
+    };
+    void *title = create(L"目标", 28), *divider = create(L"任务", 24), *objective = create(L"字", 24), *task = create(L"字", 24);
+    field<void*>(panel, 0x1738) = title; field<void*>(panel, 0x173C) = divider;
+    field<void*>(panel, 0x1740) = objective; field<void*>(panel, 0x1768) = task;
+    field<int>(panel, 0x1C) = field<int>(panel, 0x24) = 1;
+    auto place = reinterpret_cast<void(__fastcall*)(void*)>(code + 0x35D60);
+    int texts = 0, wrapped = 0, wrong = 0;
+    for (UINT id = 1; id < 65535; ++id) {
+        const wchar_t* line = nullptr;
+        const int n = LoadStringW(cres, id, reinterpret_cast<LPWSTR>(&line), 0);
+        if (n < 4 || n > 60) continue;
+        const std::string s = gb(std::wstring(line, n).c_str());
+        if (s.find('<') != std::string::npos || s.find('\n') != std::string::npos) continue;
+        method<int>(objective, 0x0C / 4, s.c_str());
+        method<int>(task, 0x0C / 4, s.c_str());
+        place(panel);
+        ++texts;
+        wrapped += lineEnds(objective).size() > 1;
+        // The bar of the title ends 7 units above the box, whose upper edge the frame keeps at +8.
+        const float bar = static_cast<float>(field<int>(panel, 0x2818 + 8) - 33);
+        const float inkTop = top(title) + 28 * 0.10f, inkBottom = top(title) + 28 * 0.83f;
+        if (bottom(title) > top(objective) || bottom(objective) > top(divider) || bottom(divider) > top(task) ||
+            bottom(task) > field<int>(panel, 0x2818 + 8) + field<int>(panel, 0x2818 + 0x10) ||
+            inkTop < bar + 1 || inkBottom > bar + 25) {
+            if (!wrong++) printf("FAIL objectives, text %u: title %g to %g, bar %g, objective %g to %g, divider %g to %g, task %g to %g\n", id, top(title),
+                                 bottom(title), bar, top(objective), bottom(objective), top(divider), bottom(divider), top(task), bottom(task));
+        }
+    }
+    g_failures += wrong;
+    printf("objectives: %d texts placed, %d on two or more lines, %d wrong\n", texts, wrapped, wrong);
+    CHECK(texts > 2000 && wrapped > 500);
+}
+
 template <class F> static F called(uint8_t* code, uint32_t site) {
     CHECK(code[site] == 0xE8 || code[site] == 0xE9);
     return reinterpret_cast<F>(code + site + 5 + field<int32_t>(code, site + 1));
@@ -547,6 +601,16 @@ int main(int argc, char** argv) {
     p = makeText(font, gb(L"中文<color 255 0 0>红色</color>abc"), 0, h);
     printf("tagged length %zu\n", length(p));
     CHECK(field<uint16_t*>(p, 0x14)[0] == 0xD6D0);
+    // A text object that has shown Chinese characters from several textures, then nothing: the engine
+    // draws a text with one texture by its length (+24h set), otherwise from the lists of the old text.
+    for (const wchar_t* t : {L"将难度设为简单，可随时更改。", L"Easy"})
+        for (const char* empty : {"", "<color 255 0 0>"}) {
+            p = makeText(font, gb(t), 0, h);
+            method<int>(p, 0x0C / 4, empty);
+            CHECK(length(p) == 0 && field<uint8_t>(p, 0x24) == 1);
+            method<int>(p, 0x0C / 4, gb(t).c_str());
+            CHECK(length(p) > 0);
+        }
     Text w(gb(L"中文abc"));
     int width = method<int>(font, 0x38 / 4, &w.s);
     CHECK(width > 2 * h - 8);
@@ -701,6 +765,7 @@ int main(int argc, char** argv) {
     }
     AddVectoredExceptionHandler(1, crashed);
     if (shell) testElements(reinterpret_cast<uint8_t*>(shell));
+    if (shell) testObjectives(reinterpret_cast<uint8_t*>(shell), cres, font);
     if (shell) testUpgradeScreen(reinterpret_cast<uint8_t*>(shell));
     // Long text is cut at 1022 characters by the engine; it must not crash.
     p = makeText(font, std::string(500, 'a') + gb(std::wstring(900, L'字').c_str()), 400, h);

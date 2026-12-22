@@ -307,12 +307,24 @@ int callJoined(TextFn original, void* self, const WideString* text) {
     WideString s{joined.data(), joined.data() + joined.size() - 1, joined.data() + joined.size()};
     return original(self, &s);
 }
-int __fastcall hookPlainSetText(void* self, int, const WideString* t) { return callJoined(g_plainSetText, self, t); }
+// A text whose characters lie on several textures is drawn from a list per texture. The engine leaves the
+// lists alone when the text becomes empty, and the old text stays on the picture. Marks an empty text (+14h
+// begin, +18h end) as one with a single texture (+24h): that one is drawn by its length.
+int clearedWhenEmpty(int result, void* text) {
+    auto object = static_cast<uint8_t*>(text);
+    if (*reinterpret_cast<uint16_t**>(object + 0x14) == *reinterpret_cast<uint16_t**>(object + 0x18)) object[0x24] = 1;
+    return result;
+}
+
+int __fastcall hookPlainSetText(void* self, int, const WideString* t) {
+    return clearedWhenEmpty(callJoined(g_plainSetText, self, t), self);
+}
 int __fastcall hookFormattedSetText(void* self, int, const WideString* t) {
     constexpr size_t kLongest = 1023;  // beyond this the engine loses the terminator of its own copy
     std::vector<uint16_t> text;
     if (!joinPairs(t, text)) {
-        if (!t || t->end - t->begin <= static_cast<ptrdiff_t>(kLongest)) return g_formattedSetText(self, t);
+        if (!t || t->end - t->begin <= static_cast<ptrdiff_t>(kLongest))
+            return clearedWhenEmpty(g_formattedSetText(self, t), self);
         text.assign(t->begin, t->end);
         text.push_back(0);
     }
@@ -321,7 +333,7 @@ int __fastcall hookFormattedSetText(void* self, int, const WideString* t) {
         text.back() = 0;
     }
     WideString s{text.data(), text.data() + text.size() - 1, text.data() + text.size()};
-    return g_formattedSetText(self, &s);
+    return clearedWhenEmpty(g_formattedSetText(self, &s), self);
 }
 int __fastcall hookFontWidth(void* self, int, const WideString* t) { return callJoined(g_fontWidth, self, t); }
 
@@ -854,7 +866,7 @@ __declspec(naked) void crosshairHook() {
         jmp dword ptr [g_crosshairMethod]
     }
 }
-// Lets a six-byte "fmul dword ptr [address]" use another number.
+// Lets a six-byte calculation with "dword ptr [address]" use another number.
 bool usesNumber(uint8_t* site, const float* number) {
     DWORD old;
     if (!VirtualProtect(site, 6, PAGE_EXECUTE_READWRITE, &old)) return false;
@@ -874,6 +886,17 @@ bool enlargeMark(uint8_t* base) {
     for (uintptr_t site : sites)
         if (!usesNumber(base + site, &g_markSize)) return false;
     return true;
+}
+
+// The title of the objectives panel stands three units above the middle of its bar, which suits a line of
+// Latin letters with their descenders. Chinese characters fill their line and touched the lower edge of the bar.
+const float g_titleLift = 6;
+bool raiseTitle(uint8_t* base) {
+    uint8_t* site = base + 0x362D1;
+    const uint8_t* lift = base + 0x1EAB80;
+    uint8_t expected[6] = {0xD8, 0x25};  // fsub dword ptr [3.0]
+    memcpy(expected + 2, &lift, 4);
+    return matches(site, expected, sizeof expected) && usesNumber(site, &g_titleLift);
 }
 
 // Points a five-byte call to another function.
@@ -930,7 +953,7 @@ bool enlargeElements(HMODULE shell) {
     for (auto& c : calls)
         if (!callsTo(base + c.site, base + c.target)) return false;
 
-    if (!enlargeMark(base)) return false;
+    if (!enlargeMark(base) || !raiseTitle(base)) return false;
     Entries entries;
     auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
     const IMAGE_SECTION_HEADER* text = IMAGE_FIRST_SECTION(nt);
