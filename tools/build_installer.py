@@ -1,0 +1,84 @@
+"""Pack the add-on into a single-file installer and test its file operations.
+
+usage: build_installer.py --version TEXT [--engine LITHTECH_EXE]
+
+Needs the add-on from build.py and the MSVC x86 build tools. With --engine (the program from
+Killer App Mod 1.1b) the installation tests run in a temporary folder.
+"""
+import argparse
+import hashlib
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+
+ROOT = Path(__file__).resolve().parent.parent
+SOURCE = ROOT / "src/installer"
+WORK = ROOT / "build/installer"
+VSWHERE = Path(os.environ.get("ProgramFiles(x86)", "")) / "Microsoft Visual Studio/Installer/vswhere.exe"
+
+
+def icon(path):
+    """A light trail turning a corner."""
+    s = 256
+    image = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(image)
+    d.rounded_rectangle((8, 8, s - 9, s - 9), 48, fill=(6, 18, 40, 255))
+    for width, color in ((34, (0, 80, 150, 255)), (18, (40, 190, 255, 255)), (6, (225, 250, 255, 255))):
+        d.line((48, 196, 128, 196, 128, 76, 208, 76), fill=color, width=width, joint="curve")
+    image.save(path, sizes=[(n, n) for n in (16, 20, 24, 32, 48, 64, 128, 256)])
+
+
+def cabinet(archive, target):
+    ddf = target.with_suffix(".ddf")
+    ddf.write_text("\n".join((
+        ".Set CabinetNameTemplate=" + target.name, '.Set DiskDirectoryTemplate="%s"' % target.parent, ".Set MaxDiskSize=0",
+        ".Set Cabinet=on", ".Set Compress=on", ".Set CompressionType=LZX", ".Set CompressionMemory=21",
+        ".Set InfFileName=nul", ".Set RptFileName=nul", '"%s" addon.rez' % archive)) + "\n", encoding="ascii")
+    subprocess.run(["makecab", "/F", str(ddf)], check=True, stdout=subprocess.DEVNULL)
+
+
+def compile_all():
+    vs = subprocess.run([str(VSWHERE), "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                         "-property", "installationPath"], capture_output=True, text=True, check=True).stdout.strip()
+    flags = "/nologo /std:c++17 /W4 /WX /O2 /MT /EHsc /utf-8 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601"
+    libs = "user32.lib gdi32.lib advapi32.lib ole32.lib shell32.lib setupapi.lib bcrypt.lib"
+    script = WORK / "build.cmd"
+    script.write_text("\n".join((
+        "@echo off", 'set "PATH=%s;%%PATH%%"' % VSWHERE.parent,
+        'call "%s\\VC\\Auxiliary\\Build\\vcvars32.bat" >nul || exit /b 1' % vs, "rc /nologo installer.rc || exit /b 1",
+        "cl %s core.cpp main.cpp installer.res /Fe:installer.exe /link /SUBSYSTEM:WINDOWS,6.01 /MANIFEST:NO %s || exit /b 1" % (flags, libs),
+        'cl %s core.cpp "%s" /Fe:addon_files_test.exe /link /MANIFEST:EMBED %s || exit /b 1' % (flags, ROOT / "tests/installer_test.cpp", libs))) + "\n")
+    r = subprocess.run(["cmd", "/d", "/c", str(script)], cwd=WORK, capture_output=True, text=True, errors="replace")
+    if r.returncode:
+        raise SystemExit("build_installer: compilation failed\n" + r.stdout + r.stderr)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--version", required=True)
+    p.add_argument("--engine", type=Path)
+    a = p.parse_args()
+    archive = ROOT / "build/addon/Tron2_zh-CN.rez"
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    WORK.mkdir(parents=True, exist_ok=True)
+    for f in SOURCE.iterdir():
+        shutil.copy2(f, WORK / f.name)
+    icon(WORK / "app.ico")
+    cabinet(archive, WORK / "payload.cab")
+    (WORK / "payload.txt").write_bytes(("%s\n%s\n" % (a.version, digest)).encode("ascii"))
+    compile_all()
+    if a.engine:
+        with tempfile.TemporaryDirectory() as folder:
+            subprocess.run([str(WORK / "addon_files_test.exe"), folder, str(a.engine.resolve()), str(WORK / "payload.cab"), str(WORK / "payload.txt")], check=True)
+    target = ROOT / "dist" / ("Tron2-zh-CN-%s.exe" % a.version)
+    target.parent.mkdir(exist_ok=True)
+    shutil.copy2(WORK / "installer.exe", target)
+    print("%s, %d bytes, sha256 %s, add-on sha256 %s" % (target.name, target.stat().st_size, hashlib.sha256(target.read_bytes()).hexdigest(), digest))
+
+
+if __name__ == "__main__":
+    main()

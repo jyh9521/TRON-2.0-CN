@@ -1,0 +1,11 @@
+#define IDD_MAIN 100
+#define IDI_APP 101
+#define IDR_CAB 110
+#define IDR_INFO 111
+#define IDC_TITLE 200
+#define IDC_VERSION 201
+#define IDC_FOLDER 202
+#define IDC_BROWSE 203
+#define IDC_STATUS 204
+#define IDC_INSTALL 205
+#define IDC_REMOVE 206

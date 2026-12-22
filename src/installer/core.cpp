@@ -1,0 +1,221 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <bcrypt.h>
+#include <setupapi.h>
+#include <tlhelp32.h>
+#include "core.h"
+
+using std::string;
+using std::wstring;
+
+namespace {
+
+const wchar_t kFolder[] = L"\\Custom\\Mods\\Retail\\";
+const wchar_t kMod[] = L"Killer_App_Mod.REZ";
+const wchar_t kAddon[] = L"Tron2_zh-CN.rez";
+const wchar_t kRecord[] = L"Tron2_zh-CN.install";  // version, then the SHA-256 of what was written
+const wchar_t kStaged[] = L"Tron2_zh-CN.new";
+const char kEngine[] = "63abeda1d8a003538811f12cecec91ef31ace229b95bb35e02042be24592a9ca";
+
+bool exists(const wstring& p) {
+    DWORD a = GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+ULONGLONG sizeOf(const wstring& p) {
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &d)) return 0;
+    return static_cast<ULONGLONG>(d.nFileSizeHigh) << 32 | d.nFileSizeLow;
+}
+
+wstring reason(const wchar_t* what) {
+    DWORD e = GetLastError();
+    wchar_t* text = nullptr;
+    FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, e, 0,
+                   reinterpret_cast<wchar_t*>(&text), 0, nullptr);
+    wstring r = wstring(what) + L"（错误 " + std::to_wstring(e) + L"）\n" + (text ? text : L"");
+    LocalFree(text);
+    return r;
+}
+
+bool writeAll(const wstring& path, const void* data, size_t size) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD done = 0;
+    bool ok = WriteFile(f, data, static_cast<DWORD>(size), &done, nullptr) && done == size && FlushFileBuffers(f);
+    DWORD e = GetLastError();
+    CloseHandle(f);
+    if (!ok) { DeleteFileW(path.c_str()); SetLastError(e); }
+    return ok;
+}
+
+string readRecord(const wstring& path) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return {};
+    char b[256];
+    DWORD n = 0;
+    ReadFile(f, b, sizeof b, &n, nullptr);
+    CloseHandle(f);
+    string s(b, n);
+    size_t line = s.find('\n');
+    return line == string::npos ? string() : s.substr(line + 1, 64);
+}
+
+bool gameRunning() {
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (s == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W p{sizeof p};
+    bool found = false;
+    for (BOOL ok = Process32FirstW(s, &p); ok && !found; ok = Process32NextW(s, &p)) found = !_wcsicmp(p.szExeFile, L"lithtech.exe");
+    CloseHandle(s);
+    return found;
+}
+
+UINT CALLBACK extractOne(PVOID context, UINT message, UINT_PTR p1, UINT_PTR) {
+    if (message == SPFILENOTIFY_FILEINCABINET) {
+        auto info = reinterpret_cast<FILE_IN_CABINET_INFO_W*>(p1);
+        wcscpy_s(info->FullTargetName, static_cast<const wstring*>(context)->c_str());
+        return FILEOP_DOIT;
+    }
+    if (message == SPFILENOTIFY_FILEEXTRACTED) return reinterpret_cast<FILEPATHS_W*>(p1)->Win32Error;
+    return NO_ERROR;
+}
+
+wstring registry(HKEY root, const wchar_t* key, const wchar_t* value) {
+    wchar_t b[MAX_PATH * 2];
+    DWORD size = sizeof b;
+    if (RegGetValueW(root, key, value, RRF_RT_REG_SZ, nullptr, b, &size)) return {};
+    return b;
+}
+
+}  // namespace
+
+string sha256File(const wstring& path) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return {};
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    string out;
+    if (!BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) && !BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0)) {
+        std::vector<unsigned char> b(1 << 20);
+        DWORD n = 0;
+        BOOL ok;
+        while ((ok = ReadFile(f, b.data(), static_cast<DWORD>(b.size()), &n, nullptr)) != FALSE && n) BCryptHashData(hash, b.data(), n, 0);
+        unsigned char d[32];
+        if (ok && !BCryptFinishHash(hash, d, 32, 0))
+            for (unsigned char c : d) { out += "0123456789abcdef"[c >> 4]; out += "0123456789abcdef"[c & 15]; }
+    }
+    if (hash) BCryptDestroyHash(hash);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    CloseHandle(f);
+    return out;
+}
+
+State inspect(const wstring& game, const Payload& payload) {
+    if (game.empty() || !exists(game + L"\\Game.rez") || !exists(game + L"\\Lithtech.exe")) return State::NoGame;
+    const wstring folder = game + kFolder;
+    if (!sizeOf(folder + kMod)) return State::NoMod;
+    if (exists(folder + kAddon)) {
+        const string now = sha256File(folder + kAddon);
+        if (now == payload.sha256) return State::Installed;
+        return !now.empty() && now == readRecord(folder + kRecord) ? State::OtherVersion : State::Foreign;
+    }
+    return sha256File(game + L"\\Lithtech.exe") == kEngine ? State::Ready : State::WrongMod;
+}
+
+wstring describe(State state) {
+    switch (state) {
+    case State::NoGame: return L"这个目录里没有《TRON 2.0》，请选择游戏安装目录";
+    case State::NoMod: return L"没有找到 Killer App Mod，请先安装 Killer App Mod 1.1b";
+    case State::WrongMod: return L"Lithtech.exe 不是 Killer App Mod 1.1b 的版本，请先安装 Killer App Mod 1.1b";
+    case State::Ready: return L"可以安装";
+    case State::Installed: return L"已安装这个版本";
+    case State::OtherVersion: return L"已安装其他版本，点“安装”更新";
+    case State::Foreign: return L"Custom\\Mods\\Retail 里已有内容不明的 Tron2_zh-CN.rez，请先把它移走";
+    }
+    return {};
+}
+
+Result install(const wstring& game, const Payload& payload) {
+    const State state = inspect(game, payload);
+    if (state == State::NoGame || state == State::NoMod || state == State::WrongMod || state == State::Foreign) return {false, describe(state)};
+    if (sha256File(game + L"\\Lithtech.exe") != kEngine) return {false, describe(State::WrongMod)};
+    if (gameRunning()) return {false, L"请先退出游戏"};
+    const wstring folder = game + kFolder, staged = folder + kStaged;
+    if (state != State::Installed) {
+        wchar_t temp[MAX_PATH], cab[MAX_PATH];
+        if (!GetTempPathW(MAX_PATH, temp) || !GetTempFileNameW(temp, L"t2z", 0, cab)) return {false, reason(L"无法创建临时文件")};
+        bool ok = writeAll(cab, payload.cab.data(), payload.cab.size());
+        wstring error = ok ? L"" : reason(L"无法写入临时文件");
+        if (ok && !SetupIterateCabinetW(cab, 0, extractOne, const_cast<wstring*>(&staged))) {
+            error = reason(L"无法写入游戏目录");
+            ok = false;
+        }
+        DeleteFileW(cab);
+        if (ok && sha256File(staged) != payload.sha256) {
+            error = L"解出的文件校验失败，安装程序可能已损坏";
+            ok = false;
+        }
+        if (ok && !MoveFileExW(staged.c_str(), (folder + kAddon).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            error = reason(L"无法替换原有的插件文件，请确认游戏已经退出");
+            ok = false;
+        }
+        if (!ok) {
+            DeleteFileW(staged.c_str());
+            return {false, error};
+        }
+    }
+    const string record = payload.version + "\n" + payload.sha256 + "\n";
+    if (!writeAll(folder + kRecord, record.data(), record.size())) return {false, reason(L"无法写入安装记录")};
+    if (sha256File(folder + kAddon) != payload.sha256) return {false, L"写入后的文件校验失败，请重新安装"};
+    return {true, L"安装完成，请从启动器开始游戏"};
+}
+
+Result uninstall(const wstring& game, const Payload& payload) {
+    const wstring folder = game + kFolder;
+    if (!exists(folder + kAddon)) {
+        DeleteFileW((folder + kRecord).c_str());
+        return {true, L"没有安装汉化"};
+    }
+    if (gameRunning()) return {false, L"请先退出游戏"};
+    const string now = sha256File(folder + kAddon);
+    if (now.empty()) return {false, reason(L"无法读取插件文件")};
+    if (now != payload.sha256 && now != readRecord(folder + kRecord))
+        return {false, L"Tron2_zh-CN.rez 的内容在安装后被改过，没有删除"};
+    if (!DeleteFileW((folder + kAddon).c_str())) return {false, reason(L"无法删除插件文件，请确认游戏已经退出")};
+    DeleteFileW((folder + kRecord).c_str());
+    DeleteFileW((folder + kStaged).c_str());
+    return {true, L"汉化已卸载"};
+}
+
+wstring findGame() {
+    std::vector<wstring> places = {registry(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Monolith Productions\\Tron 2.0\\1.0", L"installdir")};
+    wstring steam = registry(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath");
+    for (wchar_t& c : steam) if (c == L'/') c = L'\\';
+    if (!steam.empty()) {
+        places.push_back(steam + L"\\steamapps\\common\\Tron 2.0");
+        HANDLE f = CreateFileW((steam + L"\\steamapps\\libraryfolders.vdf").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            string text(GetFileSize(f, nullptr), 0);
+            DWORD n = 0;
+            ReadFile(f, &text[0], static_cast<DWORD>(text.size()), &n, nullptr);
+            CloseHandle(f);
+            for (size_t at = 0; (at = text.find("\"path\"", at)) != string::npos;) {
+                size_t a = text.find('"', at + 6), b = a == string::npos ? a : text.find('"', a + 1);
+                if (b == string::npos) break;
+                string p;
+                for (size_t i = a + 1; i < b; ++i) { if (text[i] == '\\' && i + 1 < b) ++i; p += text[i]; }
+                int len = MultiByteToWideChar(CP_UTF8, 0, p.data(), static_cast<int>(p.size()), nullptr, 0);
+                wstring w(len, 0);
+                MultiByteToWideChar(CP_UTF8, 0, p.data(), static_cast<int>(p.size()), &w[0], len);
+                places.push_back(w + L"\\steamapps\\common\\Tron 2.0");
+                at = b;
+            }
+        }
+    }
+    for (wstring& p : places) {
+        while (!p.empty() && p.back() == L'\\') p.pop_back();
+        if (!p.empty() && exists(p + L"\\Game.rez")) return p;
+    }
+    return {};
+}

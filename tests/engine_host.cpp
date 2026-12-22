@@ -1,6 +1,9 @@
 // Offline test: maps the game executable without running its entry point,
 // loads the string-table DLL next to it and drives the engine's own text code.
 // usage: engine_host GAME_EXE CRES_DLL FONT_FFB OUT_TXT [CSHELL_DLL]
+//        engine_host GAME_EXE --order NAME REZ...
+// The second form registers the archives in the given order, like repeated -rez options,
+// and prints which archive the engine reads NAME from.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winternl.h>
@@ -24,7 +27,11 @@ static std::vector<uint8_t> readFile(const char* name) {
     return d;
 }
 
-static int __cdecl missing() { printf("call to an unavailable function\n"); ExitProcess(3); }
+static bool g_starting;  // while the game's static initializers run
+static int __cdecl missing() {
+    if (g_starting) RaiseException(0xE0000001, 0, 0, nullptr);
+    printf("call to an unavailable function\n"); fflush(stdout); ExitProcess(3);
+}
 
 static uint8_t* mapImage(const char* name) {
     auto d = readFile(name);
@@ -162,11 +169,57 @@ static int relaunch(const char* game) {
     return 4;
 }
 
+static LONG CALLBACK crashed(EXCEPTION_POINTERS* e) {
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    printf("access violation at %p, address %p\n", e->ExceptionRecord->ExceptionAddress, reinterpret_cast<void*>(e->ExceptionRecord->ExceptionInformation[1]));
+    fflush(stdout);
+    TerminateProcess(GetCurrentProcess(), 3);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void initialize() {
+    *reinterpret_cast<int*>(0x5EC7A4) = *reinterpret_cast<int*>(0x5EC7A8) = -1;  // use the plain _onexit
+    g_starting = true;
+    int skipped = 0;
+    for (auto f = reinterpret_cast<void(__cdecl**)()>(0x5A8000); f < reinterpret_cast<void(__cdecl**)()>(0x5A9164); ++f) {
+        if (!*f) continue;
+        __try { (*f)(); } __except (EXCEPTION_EXECUTE_HANDLER) { ++skipped; }  // graphics and sound are not available
+    }
+    g_starting = false;
+    if (skipped) printf("%d initializers skipped\n", skipped);
+}
+
+static int resourceOrder(const char* name, char** archives, int count) {
+    static uint8_t manager[0x2000];
+    initialize();
+    AddVectoredExceptionHandler(1, crashed);
+    field<uintptr_t>(manager, 0) = 0x589520;
+    method<int>(manager, 1);
+    std::vector<int> loaded(count);
+    std::vector<void*> trees(count);
+    int opened = 0;
+    method<int>(manager, 6, archives, count, loaded.data(), &opened);
+    if (opened != count) { printf("only %d of %d archives opened\n", opened, count); return 1; }
+    int i = 0;  // the list starts with the archive registered last
+    for (auto n = field<void*>(manager, 8); n != manager + 4; n = field<void*>(n, 4)) trees[count - ++i] = field<void*>(field<void*>(n, 8), 12);
+    struct { int type; const char* name; int id; } ref = {0, name, 0};
+    void* found = method<void*>(manager, 9, &ref, 0xFF);
+    if (!found) { printf("%s: not found\n", name); return 1; }
+    for (i = 0; i < count; ++i)
+        if (trees[i] == field<void*>(found, 0x10)) printf("%s: %s\n", name, archives[i]);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc < 5) return 2;
     if (!GetEnvironmentVariableA("ENGINE_HOST_CHILD", nullptr, 0)) return relaunch(argv[1]);
     SetConsoleOutputCP(65001);
     g_base = mapImage(argv[1]);
+    if (!strcmp(argv[2], "--order")) {
+        int r = resourceOrder(argv[3], argv + 4, argc - 4);
+        fflush(stdout);
+        TerminateProcess(GetCurrentProcess(), r);
+    }
     void* host = nullptr;
     auto peb = reinterpret_cast<uint8_t*>(__readfsdword(0x30));
     host = field<void*>(peb, 8);
