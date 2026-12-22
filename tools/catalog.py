@@ -17,6 +17,9 @@ from validate_catalog import validate_catalog
 ROOT = Path(__file__).resolve().parent.parent
 LOCALE = ROOT / "locales" / "zh-CN"
 LIMIT = 1023  # bytes the game reads per string
+# Names the game writes to the player profile. Its parser rejects non-ASCII keys,
+# and the client then crashes at every start.
+INTERNAL = {1008, *range(1300, 1345), *range(2101, 2109)}
 
 COLOR = re.compile(r"<color \d+ \d+ \d+>")
 FORMAT = re.compile(r"%\d+(?:![^!]*!)?")
@@ -72,6 +75,8 @@ def check(data):
         if e["disposition"] != "translated":
             continue
         name = e["id"]
+        if int(name) in INTERNAL:
+            errors.append(name + ": internal name, must stay in English")
         if collections.Counter(FORMAT.findall(s)) != collections.Counter(FORMAT.findall(t)):
             errors.append(name + ": placeholders differ")
         if s.count("@") != t.count("@"):

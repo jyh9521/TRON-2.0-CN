@@ -3,7 +3,7 @@
 《电子世界争霸战 2.0》（TRON 2.0，2003）PC 版的简体中文汉化，以插件形式装在社区现代化补丁 [Killer App Mod](https://tron.hirnschwund.net/) 1.1b 上。
 
 > [!NOTE]
-> 目前是 0.1.1 测试版，还没有在游戏里实际运行过，也没有发布下载。文本逐条对照英文自查过一遍，还没有经人复核。已完成的检查见[验收记录](docs/ACCEPTANCE.md)。
+> 目前是 0.1.2 测试版，还没有完成游戏内检查，也没有发布下载。文本逐条对照英文自查过一遍，还没有经人复核。已完成的检查见[验收记录](docs/ACCEPTANCE.md)。
 
 ## 安装
 
@@ -50,7 +50,7 @@ python -m pip install -r requirements.txt
 pwsh -File tools/build_dll.ps1
 python tools/images.py --game <游戏目录> --mod-files <补丁安装程序解出的 Retail/REZ> --cjk-font <NotoSansCJK-Regular.ttc>
 python tools/build.py --game <游戏目录> --mod <gamep6.REZ> --cjk-font <NotoSansCJK-Regular.ttc>
-python tools/build_installer.py --version 0.1.1 --engine <补丁的 Lithtech.exe>
+python tools/build_installer.py --version 0.1.2 --engine <补丁的 Lithtech.exe>
 ```
 
 输入文件的来源和 SHA-256 见 [inputs.json](inputs.json)，`gamep6.REZ` 用补丁安装程序里的英语 16:9 版本。插件生成在 `build/addon`，安装程序生成在 `dist`。
