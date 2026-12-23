@@ -718,6 +718,61 @@ bool limitPictures(HMODULE engine) {
     return true;
 }
 
+// The engine numbers the bound keys itself: key n reports its changes at offset n * 4. The Steam overlay
+// takes these offsets for key codes, so the 23rd key (offset 88, the code of F12) takes a screenshot.
+// That key gets offset 89. The engine divides by 4 and still finds key 22.
+constexpr DWORD kScreenshotKey = 88;
+struct DataObject { const GUID* type; DWORD offset, kind, flags; };
+struct DataFormat { DWORD size, objectSize, flags, dataSize, count; DataObject* objects; };
+HRESULT WINAPI setFormat(void* device, DataFormat* format) {
+    static const GUID kKey = {0x55728220, 0xD33C, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+    for (DWORD i = 0; i < format->count; ++i) {
+        DataObject& object = format->objects[i];
+        if (object.offset == kScreenshotKey && object.type && *object.type == kKey) ++object.offset;
+    }
+    using Set = HRESULT(WINAPI*)(void*, DataFormat*);
+    return (*reinterpret_cast<Set* const*>(device))[0x2C / 4](device, format);
+}
+// The state of all keys is read as one number per key; moves the state of that key back into place.
+HRESULT WINAPI readState(void* device, DWORD size, uint8_t* state) {
+    using Get = HRESULT(WINAPI*)(void*, DWORD, void*);
+    HRESULT result = (*reinterpret_cast<Get* const*>(device))[0x24 / 4](device, size, state);
+    if (SUCCEEDED(result) && size >= kScreenshotKey + 4) {
+        static const uint8_t kMoved[] = {0x00, 0x80, 0x00, 0x00};
+        if (!memcmp(state + kScreenshotKey, kMoved, 4)) memcpy(state + kScreenshotKey, "\x80\0\0", 4);
+    }
+    return result;
+}
+// Run in place of the call and the test of its result.
+__declspec(naked) void formatHook() {
+    __asm {
+        push [esp + 8]
+        push [esp + 8]
+        call setFormat
+        test eax, eax
+        ret 8
+    }
+}
+__declspec(naked) void stateHook() {
+    __asm {
+        push [esp + 0Ch]
+        push [esp + 0Ch]
+        push [esp + 0Ch]
+        call readState
+        test eax, eax
+        ret 0Ch
+    }
+}
+bool moveScreenshotKey(HMODULE engine) {
+    if (reinterpret_cast<uintptr_t>(engine) != kImageBase) return false;
+    static const uint8_t kPlay[] = {0xFF, 0x51, 0x2C, 0x85, 0xC0, 0x74, 0x1E};         // call [ecx+2Ch]; test eax, eax
+    static const uint8_t kAssign[] = {0x8B, 0x08, 0xFF, 0x51, 0x2C, 0x55, 0x8B, 0xF8};  // mov ecx, [eax]; call [ecx+2Ch]
+    static const uint8_t kState[] = {0xFF, 0x52, 0x24, 0x85, 0xC0, 0x75, 0x79};        // call [edx+24h]; test eax, eax
+    auto play = reinterpret_cast<uint8_t*>(0x432A4E), assign = reinterpret_cast<uint8_t*>(0x434542), state = reinterpret_cast<uint8_t*>(0x432B65);
+    if (!matches(play, kPlay, sizeof kPlay) || !matches(assign, kAssign, sizeof kAssign) || !matches(state, kState, sizeof kState)) return false;
+    return branch(state, 5, 0xE8, stateHook) && branch(play, 5, 0xE8, formatHook) && branch(assign, 5, 0xE8, formatHook);
+}
+
 // The game creates its subtitles aligned to the left edge of their text box, so
 // short lines sit left of the middle in every language. Asks for centred lines.
 bool centreSubtitles(HMODULE shell) {
@@ -1288,11 +1343,11 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     HMODULE engine = GetModuleHandleW(nullptr);
     bool font = hookEngine(engine);
     g_drawing = hookDrawing(engine);
-    bool holders = guardHolders(engine), limit = limitPictures(engine);
+    bool holders = guardHolders(engine), limit = limitPictures(engine), keys = moveScreenshotKey(engine);
     int imports = hookImports(engine);
     ShellHooks shell{};
     imports += hookLoadedGameModules(shell);
-    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d messages=%d prompts=%d elements=%d resolutions=%d holders=%d limit=%d words=%zu", font, imports,
-                shell.subtitles, shell.messages, shell.prompts, shell.elements, shell.resolutions, holders, limit, g_pairCount);
+    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d messages=%d prompts=%d elements=%d resolutions=%d holders=%d limit=%d keys=%d words=%zu", font, imports,
+                shell.subtitles, shell.messages, shell.prompts, shell.elements, shell.resolutions, holders, limit, keys, g_pairCount);
     return TRUE;
 }

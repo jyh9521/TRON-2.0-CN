@@ -636,6 +636,55 @@ static void testResolutions(uint8_t* code) {
     printf("resolutions: %u\n", count);
 }
 
+// The engine's own code that prepares the keyboard (0x4328C0), with 30 bound keys on a keyboard, or with
+// other buttons. No key may use offset 88 (F12 to the Steam overlay); all keep their number.
+struct KeyFormat { DWORD size, objectSize, flags, dataSize, count; struct { const GUID* type; DWORD offset, kind, flags; } * objects; };
+static std::vector<DWORD> g_offsets;
+static HRESULT WINAPI keyDevice1(void*) { return 0; }
+static HRESULT WINAPI keyDevice3(void*, DWORD, void*) { return 0; }
+static HRESULT WINAPI keyFormat(void*, KeyFormat* format) {
+    g_offsets.clear();
+    for (DWORD i = 0; i < format->count; ++i) g_offsets.push_back(format->objects[i].offset);
+    return 0;
+}
+static HRESULT WINAPI keyState(void*, DWORD size, uint8_t* state) {
+    memset(state, 0, size);
+    for (DWORD at : g_offsets) state[at] = 0x80;  // every key is held down
+    return 0;
+}
+static void testKeys() {
+    static void* table[0x20];
+    for (auto& t : table) t = reinterpret_cast<void*>(missing);
+    table[0x14 / 4] = table[0x18 / 4] = reinterpret_cast<void*>(keyDevice3);
+    table[0x1C / 4] = table[0x20 / 4] = reinterpret_cast<void*>(keyDevice1);
+    table[0x24 / 4] = reinterpret_cast<void*>(keyState);
+    table[0x2C / 4] = reinterpret_cast<void*>(keyFormat);
+    static void* device = table;
+    static uint8_t input[0x400], keys[30][0x180];
+    for (bool keyboard : {true, false}) {
+        memset(input, 0, sizeof input);
+        memset(keys, 0, sizeof keys);
+        field<void*>(input, 0) = &device;
+        field<uint8_t>(input, 0x80) = keyboard ? 0x13 : 0x12;
+        field<void*>(input, 0x8C) = keys[0];
+        for (int i = 0; i < 30; ++i) {
+            field<void*>(keys[i], 0) = keys[(i + 29) % 30];
+            field<void*>(keys[i], 4) = keys[(i + 1) % 30];
+            sprintf_s(reinterpret_cast<char*>(keys[i] + 8), 0x40, "key %d", i);
+            sprintf_s(reinterpret_cast<char*>(keys[i] + 0x6C), 0x40, "##%d", i);
+            field<DWORD>(keys[i], 0xD0) = 0x0C;  // a button
+            memcpy(keys[i] + 0xD4, reinterpret_cast<void*>(keyboard ? 0x58C3F0 : 0x58C400), 16);
+        }
+        CHECK((reinterpret_cast<int(__cdecl*)(void*)>(0x4328C0)(input) & 0xFF) == 1);
+        CHECK(g_offsets.size() == 30);
+        for (DWORD i = 0; i < g_offsets.size(); ++i) {
+            CHECK(g_offsets[i] == i * 4 + (keyboard && i == 22));
+            CHECK(field<void*>(input, 0x90 + g_offsets[i] / 4 * 4) == keys[i]);
+            CHECK(field<float>(keys[i], 0xEC) == 128);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 5) return 2;
     if (!GetEnvironmentVariableA("ENGINE_HOST_CHILD", nullptr, 0)) return relaunch(argv[1]);
@@ -659,6 +708,7 @@ int main(int argc, char** argv) {
 
     CHECK(*reinterpret_cast<float*>(0x5D4470) == (chosen ? 60 : 99));
     testHolders();
+    testKeys();
     if (shell) testResolutions(reinterpret_cast<uint8_t*>(shell));
 
     auto Padding = reinterpret_cast<int(*)(int, int, int)>(GetProcAddress(cres, "LocalizationPadding"));
