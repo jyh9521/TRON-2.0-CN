@@ -34,6 +34,7 @@ enum class Launcher {
 };
 
 void useUsers(HKEY users);  // for tests: another place than HKEY_USERS
+bool worksWithoutAdministrator(const std::wstring& game);  // may an ordinary user write what the game writes?
 bool asksForAdministrator(const std::wstring& game);
 std::string sha256File(const std::wstring& path);  // empty when unreadable
 Launcher launcher(const std::wstring& game);

@@ -220,6 +220,20 @@ std::vector<Mark> readRights(const wstring& path) {
     return all;
 }
 
+// Whether the user of this token, without the rights of an administrator, may change a file or folder.
+bool writable(HANDLE token, const wstring& path) {
+    const SECURITY_INFORMATION parts = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    DWORD size = 0;
+    GetFileSecurityW(path.c_str(), parts, nullptr, 0, &size);
+    std::vector<BYTE> descriptor(size);
+    if (!size || !GetFileSecurityW(path.c_str(), parts, descriptor.data(), size, &size)) return false;
+    GENERIC_MAPPING map{FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+    PRIVILEGE_SET privileges;
+    DWORD length = sizeof privileges, granted = 0;
+    BOOL allowed = FALSE;
+    return AccessCheck(descriptor.data(), token, FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE, &map, &privileges, &length, &granted, &allowed) && allowed;
+}
+
 // Notes the flags first, then takes them away.
 bool dropRights(const wstring& game) {
     const wstring path = game + kFolder + kRights;
@@ -290,6 +304,34 @@ bool replaceHelp(const wstring& game, const Payload& payload, int i, const wstri
 
 void useUsers(HKEY users) { g_users = users; }
 
+bool worksWithoutAdministrator(const wstring& game) {
+    // The launcher saves its options below HKEY_LOCAL_MACHINE, which only this feature of Windows allows then.
+    DWORD on = 1, size = sizeof on;
+    if (!RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", L"EnableVirtualization",
+                      RRF_RT_REG_DWORD, nullptr, &on, &size) && !on) return false;
+    HANDLE own = nullptr, limited = nullptr, token = nullptr;
+    BYTE sid[SECURITY_MAX_SID_SIZE];
+    DWORD length = sizeof sid;
+    SID_AND_ATTRIBUTES administrators{sid, 0};
+    bool ok = OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, &own) &&
+              CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, sid, &length) &&
+              CreateRestrictedToken(own, DISABLE_MAX_PRIVILEGE, 1, &administrators, 0, nullptr, 0, nullptr, &limited) &&
+              DuplicateTokenEx(limited, TOKEN_QUERY, nullptr, SecurityIdentification, TokenImpersonation, &token);
+    ok = ok && writable(token, game);
+    for (const wchar_t* name : {L"\\autoexec.cfg", L"\\display.cfg", L"\\launchcmds.txt", L"\\Profiles", L"\\Save", L"\\Custom"})
+        ok = ok && (GetFileAttributesW((game + name).c_str()) == INVALID_FILE_ATTRIBUTES || writable(token, game + name));
+    for (const wchar_t* folder : {L"\\Profiles\\", L"\\Save\\"}) {
+        WIN32_FIND_DATAW d;
+        HANDLE f = ok ? FindFirstFileW((game + folder + L"*").c_str(), &d) : INVALID_HANDLE_VALUE;
+        if (f == INVALID_HANDLE_VALUE) continue;
+        do ok = !wcscmp(d.cFileName, L".") || !wcscmp(d.cFileName, L"..") || writable(token, game + folder + d.cFileName);
+        while (ok && FindNextFileW(f, &d));
+        FindClose(f);
+    }
+    for (HANDLE h : {own, limited, token}) if (h) CloseHandle(h);
+    return ok;
+}
+
 bool asksForAdministrator(const wstring& game) {
     for (const Mark& m : marks(game)) {
         wstring raising, others;
@@ -350,7 +392,7 @@ State inspect(const wstring& game, const Payload& payload) {
                 const Help h = help(game, payload, i);
                 whole = whole && (h == Help::Missing || h == Help::Other || (h == Help::Ours && sha256File(game + kManuals[i].name) == payload.manualSha256[i]));
             }
-            return whole && !asksForAdministrator(game) ? State::Installed : State::Incomplete;
+            return whole && (!asksForAdministrator(game) || !worksWithoutAdministrator(game)) ? State::Installed : State::Incomplete;
         }
         return !now.empty() && now == readRecord(folder + kRecord) ? State::OtherVersion : State::Foreign;
     }
@@ -405,6 +447,8 @@ Result install(const wstring& game, const Payload& payload) {
     for (int i = 0; i < 2; ++i) record += (sha256File(game + kManuals[i].name) == payload.manualSha256[i] ? payload.manualSha256[i] : "-") + "\n";
     if (!writeAll(folder + kRecord, record.data(), record.size())) return {false, reason(L"无法写入安装记录")};
     if (sha256File(folder + kAddon) != payload.sha256) return {false, L"写入后的文件校验失败，请重新安装"};
+    if (asksForAdministrator(game) && !worksWithoutAdministrator(game))
+        return {true, L"安装完成，请从启动器开始游戏。普通权限不能写入游戏目录，所以游戏仍以管理员身份运行，Steam 的截图和游戏内界面不可用"};
     if (!dropRights(game)) return {true, reason(L"汉化安装完成，但没能去掉游戏的管理员权限要求，Steam 的截图和游戏内界面可能不可用")};
     if (!withLauncher) return {true, L"游戏汉化安装完成。TRON.exe 不是 Killer App Mod 1.1b 的版本，启动器保持原样"};
     return {true, L"安装完成，请从启动器开始游戏"};

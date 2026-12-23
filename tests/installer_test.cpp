@@ -2,6 +2,7 @@
 // usage: installer_test FOLDER LITHTECH_EXE TRON_EXE PAYLOAD_CAB PAYLOAD_TXT TRON_CHM EXPANSION_CHM STARTER_EXE
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <sddl.h>
 #include <cstdio>
 #include "../src/installer/core.h"
 
@@ -175,6 +176,24 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(inspect(game, p) == State::Incomplete && install(game, p).ok && inspect(game, p) == State::Installed);
     CHECK(uninstall(game, p).ok && sha256File(starter) == starterOriginal && !there(retail + L"Tron2_zh-CN.rights"));
     CHECK(flags(L"S-1", exe) == mark && flags(L"S-1", engine) == L"~ RUNASADMIN WINXPSP2 HIGHDPIAWARE" && flags(L"S-2", exe) == L"~ HIGHDPIAWARE");
+    // Where an ordinary user may not write, the game keeps its administrator rights.
+    const auto protect = [&](const std::wstring& path, const wchar_t* sddl) {
+        PSECURITY_DESCRIPTOR d = nullptr;
+        CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &d, nullptr));
+        CHECK(SetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, d));
+        LocalFree(d);
+    };
+    const std::wstring profiles = game + L"\\Profiles", player = profiles + L"\\Player.txt";
+    CreateDirectoryW(profiles.c_str(), nullptr);
+    write(player, "x");
+    CHECK(worksWithoutAdministrator(game));
+    protect(player, L"D:P(A;;FA;;;BA)(A;;FR;;;BU)(A;;WDSD;;;WD)");  // the test itself may still undo it
+    CHECK(!worksWithoutAdministrator(game));
+    CHECK(install(game, p).ok && sha256File(starter) == starterOriginal && flags(L"S-1", exe) == mark && !there(retail + L"Tron2_zh-CN.rights"));
+    CHECK(inspect(game, p) == State::Installed);
+    protect(player, L"D:P(A;;FA;;;WD)");
+    CHECK(worksWithoutAdministrator(game) && inspect(game, p) == State::Incomplete);
+    CHECK(install(game, p).ok && !asksForAdministrator(game) && uninstall(game, p).ok && flags(L"S-1", exe) == mark);
     write(starter, "another program");
     CHECK(install(game, p).ok && inspect(game, p) == State::Installed && uninstall(game, p).ok && read(starter).size() == 15);
     RegCloseKey(users);

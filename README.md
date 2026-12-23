@@ -3,7 +3,7 @@
 《电子世界争霸战 2.0》（TRON 2.0，2003）PC 版的简体中文汉化，以插件形式装在社区现代化补丁 [Killer App Mod](https://tron.hirnschwund.net/) 1.1b 上。
 
 > [!NOTE]
-> 目前是 0.3.5 测试版。0.2.1 已在实机上确认启动器和字幕显示中文、字幕居中，0.3.5 还没有完成游戏内检查，也没有发布下载。文本逐条对照英文自查过一遍，还没有经人复核。已完成的检查见[验收记录](docs/ACCEPTANCE.md)。
+> 目前是 0.3.6 测试版。0.2.1 已在实机上确认启动器和字幕显示中文、字幕居中，0.3.6 还没有完成游戏内检查，也没有发布下载。文本逐条对照英文自查过一遍，还没有经人复核。已完成的检查见[验收记录](docs/ACCEPTANCE.md)。
 
 ## 安装
 
@@ -26,7 +26,7 @@ Killer App Mod 的安装窗口如果在文件复制完后没有响应，先不�
 - `Custom\Mods\Retail` 里添加 `Tron2_zh-CN.rez` 和一份安装记录。
 - 游戏目录里添加 `TRONC.dll`，并把 `TRON.exe`（启动器）引用的一个库名改成它，共 5 个字节。
 - `Tron.chm` 和 `Multiplayer_Expansion_Patch_Help.chm`（启动器的帮助手册）换成中文版，英文原件改名为 `.chm.en` 留在旁边。
-- 游戏不再以管理员身份运行，Steam 的 F12 截图和游戏内界面因此可以使用：`TronLauncher.exe` 里的权限要求改为普通权限，Killer App Mod 给 `TRON.exe` 和 `Lithtech.exe` 加的“以管理员身份运行”和 Windows XP 兼容模式被去掉。你自己设置的其他兼容性选项不变。
+- 游戏不再以管理员身份运行，Steam 的 F12 截图和游戏内界面因此可以使用：`TronLauncher.exe` 里的权限要求改为普通权限，Killer App Mod 给 `TRON.exe` 和 `Lithtech.exe` 加的“以管理员身份运行”和 Windows XP 兼容模式被去掉。你自己设置的其他兼容性选项不变。如果普通权限不能写入游戏目录（例如光盘版装在 `Program Files` 里），这一项会跳过，游戏仍以管理员身份运行。
 
 卸载时再次运行安装程序，点“卸载”，`TRON.exe`、`TronLauncher.exe`、兼容性设置和帮助手册会还原成原来的内容。如果用 Steam 验证过文件，启动器和手册会变回英文，再运行安装程序点“修复”。
 
@@ -68,7 +68,7 @@ python tools/launcher.py --exe <游戏目录>/TRON.exe --mfc <游戏目录>/MFC4
 python tools/manual.py --game <游戏目录>
 python tools/manual_art.py
 python tools/manual.py --game <游戏目录>
-python tools/build_installer.py --version 0.3.5 --engine <补丁的 Lithtech.exe> --launcher <游戏目录>/TRON.exe --game <游戏目录>
+python tools/build_installer.py --version 0.3.6 --engine <补丁的 Lithtech.exe> --launcher <游戏目录>/TRON.exe --game <游戏目录>
 ```
 
 输入文件的来源和 SHA-256 见 [inputs.json](inputs.json)，`gamep6.REZ` 用补丁安装程序里的英语 16:9 版本。字体从 Google Fonts 下载。插件生成在 `build/addon`，启动器组件生成在 `build/launcher`，安装程序生成在 `dist`。`manual.py` 第一次运行时解开英文手册，画好插图后再运行一次。译文改动后要运行 `tools/words.py` 更新词语边界。
