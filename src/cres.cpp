@@ -185,7 +185,7 @@ DWORD WINAPI hookFormatMessageA(DWORD flags, LPCVOID source, DWORD id, DWORD lan
 // ---------------------------------------------------------------- imports
 
 HMODULE WINAPI hookLoadLibraryA(LPCSTR name);
-struct ShellHooks { bool subtitles, messages, prompts, elements; };
+struct ShellHooks { bool subtitles, messages, prompts, elements, resolutions; };
 void hookShell(HMODULE shell, ShellHooks& done);
 
 bool replacePointer(void** slot, void* value) {
@@ -645,6 +645,77 @@ bool hookDrawing(HMODULE engine) {
     for (uint8_t* site : sites)
         if (!branch(site, 6, 0xE8, reinterpret_cast<void (*)()>(drawFlat))) return false;
     return branch(size, 11, 0xE8, sizeHook);
+}
+
+// The engine tells every registered holder of an interface when one goes away. At the end of the game
+// CSHELL.DLL is already unloaded, some of its holders are still in the list, and the game crashes.
+// Holders whose memory is gone are left out.
+bool __cdecl holderExists(void* const* holder) {
+    MEMORY_BASIC_INFORMATION info;
+    auto readable = [&](const void* at) {
+        return VirtualQuery(at, &info, sizeof info) && info.State == MEM_COMMIT && !(info.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+    };
+    return holder && readable(holder) && readable(*holder);
+}
+// Runs in place of the call "interface is gone". ecx: list of holders, esi: index.
+__declspec(naked) void goneHook() {
+    __asm {
+        mov ecx, [ecx + esi * 4]
+        push ecx
+        push ecx
+        call holderExists
+        add esp, 4
+        pop ecx
+        test al, al
+        je done
+        mov edx, [ecx]
+        call dword ptr [edx + 4]
+    done:
+        ret
+    }
+}
+// Runs in place of the call "another interface is there". ecx: holder, eax: interface.
+__declspec(naked) void changedHook() {
+    __asm {
+        push eax
+        push ecx
+        push ecx
+        call holderExists
+        add esp, 4
+        pop ecx
+        test al, al
+        pop eax
+        je done
+        push eax
+        mov edx, [ecx]
+        call dword ptr [edx + 8]
+    done:
+        ret
+    }
+}
+bool guardHolders(HMODULE engine) {
+    if (reinterpret_cast<uintptr_t>(engine) != kImageBase) return false;
+    static const uint8_t kGone[] = {0x8B, 0x0C, 0xB1, 0x85, 0xC9, 0x74, 0x05, 0x8B, 0x11, 0xFF, 0x52, 0x04, 0x4E};
+    static const uint8_t kChanged[] = {0x8B, 0x11, 0x50, 0xFF, 0x52, 0x08, 0x4E};
+    auto gone = reinterpret_cast<uint8_t*>(0x446E8C);
+    uint8_t* const changed[] = {reinterpret_cast<uint8_t*>(0x446E6A), reinterpret_cast<uint8_t*>(0x446EE4)};
+    if (!matches(gone, kGone, sizeof kGone)) return false;
+    for (uint8_t* site : changed)
+        if (!matches(site, kChanged, sizeof kChanged)) return false;
+    for (uint8_t* site : changed)
+        if (!branch(site, 6, 0xE8, changedHook)) return false;
+    return branch(gone, 12, 0xE8, goneHook);
+}
+
+// Enemies stutter at more than about 100 pictures a second. The engine has a limit of its own, the
+// setting MaxFPS, which is off (0) by default. A value the player has set stays.
+bool limitPictures(HMODULE engine) {
+    if (reinterpret_cast<uintptr_t>(engine) != kImageBase) return false;
+    static const uint8_t kLimit[] = {0xD9, 0x05, 0x70, 0x44, 0x5D, 0x00, 0xD8, 0x1D, 0xC8, 0x73, 0x58, 0x00};  // fld [5D4470h]; fcomp [0.0]
+    if (!matches(reinterpret_cast<uint8_t*>(0x40DE55), kLimit, sizeof kLimit)) return false;
+    auto limit = reinterpret_cast<float*>(0x5D4470);
+    if (*limit == 0) *limit = 99;
+    return true;
 }
 
 // The game creates its subtitles aligned to the left edge of their text box, so
@@ -1174,7 +1245,22 @@ bool fit(HMODULE shell) {
 }
 }  // namespace upgrade
 
+// The display options only list resolutions of 4:3. With any other one the list starts at 640 by 480,
+// and leaving the screen switches to that. Lists every resolution from 640 by 480 on.
+bool listResolutions(HMODULE shell) {
+    auto site = reinterpret_cast<uint8_t*>(shell) + 0x5BEC5;
+    static const uint8_t kOnly43[] = {0x0F, 0x85, 0x49, 0x02, 0x00, 0x00, 0x8A, 0x03};  // jne: next resolution
+    if (!matches(site, kOnly43, sizeof kOnly43)) return false;
+    DWORD old;
+    if (!VirtualProtect(site, 6, PAGE_EXECUTE_READWRITE, &old)) return false;
+    memset(site, 0x90, 6);
+    VirtualProtect(site, 6, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), site, 6);
+    return true;
+}
+
 void hookShell(HMODULE shell, ShellHooks& done) {
+    done.resolutions |= listResolutions(shell);
     done.subtitles |= centreSubtitles(shell);
     done.messages |= alignMessages(shell);
     done.prompts |= enlargePrompts(shell);
@@ -1202,10 +1288,11 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     HMODULE engine = GetModuleHandleW(nullptr);
     bool font = hookEngine(engine);
     g_drawing = hookDrawing(engine);
+    bool holders = guardHolders(engine), limit = limitPictures(engine);
     int imports = hookImports(engine);
     ShellHooks shell{};
     imports += hookLoadedGameModules(shell);
-    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d messages=%d prompts=%d elements=%d words=%zu", font, imports,
-                shell.subtitles, shell.messages, shell.prompts, shell.elements, g_pairCount);
+    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d messages=%d prompts=%d elements=%d resolutions=%d holders=%d limit=%d words=%zu", font, imports,
+                shell.subtitles, shell.messages, shell.prompts, shell.elements, shell.resolutions, holders, limit, g_pairCount);
     return TRUE;
 }

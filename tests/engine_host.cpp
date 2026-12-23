@@ -578,6 +578,64 @@ static void testUpgradeScreen(uint8_t* code) {
     printf("upgrade screen: %d mouse positions\n", points);
 }
 
+// The engine's own notification (0x446DB0: an interface goes away, 0x446EB0: another one is there), with
+// a holder that is there, an empty place and one whose module is no longer loaded.
+static int g_told[2];
+static void __fastcall toldGone(void*, int) { ++g_told[0]; }
+static void __fastcall toldChanged(void*, int, void*) { ++g_told[1]; }
+static void testHolders() {
+    struct List { uint32_t count, room; void** items; };
+    static void* table[] = {nullptr, reinterpret_cast<void*>(toldGone), reinterpret_cast<void*>(toldChanged)};
+    static void* holder = table;
+    void* unloaded = VirtualAlloc(nullptr, 0x1000, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(unloaded != nullptr);
+    void* holders[] = {&holder, unloaded, nullptr, &holder};
+    int first = 0, second = 0;
+    void* interfaces[] = {&first, &second};
+    List known{2, 2, interfaces}, told{4, 4, holders}, waiting{0, 0, nullptr};
+    static uint8_t entry[0x40];
+    field<List*>(entry, 0x0C) = &known;
+    field<List*>(entry, 0x10) = &told;
+    field<List*>(entry, 0x18) = &waiting;
+    auto change = reinterpret_cast<void(__fastcall*)(void*, int, void*)>(0x446EB0);
+    auto remove = reinterpret_cast<void(__fastcall*)(void*, int, void*)>(0x446DB0);
+    change(entry, 0, &first);
+    CHECK(g_told[0] == 0 && g_told[1] == 2);
+    remove(entry, 0, &first);  // the other one takes its place
+    CHECK(g_told[0] == 0 && g_told[1] == 4 && field<void*>(entry, 0x14) == &second);
+    remove(entry, 0, &second);  // none is left
+    CHECK(g_told[0] == 2 && g_told[1] == 4 && !field<void*>(entry, 0x14));
+    VirtualFree(unloaded, 0, MEM_RELEASE);
+}
+
+// The list of resolutions, made by the game's own code from modes like those of a wide display.
+struct Mode { uint8_t names[0x104]; uint32_t width, height, depth; Mode* next; };
+static Mode g_modes[7];
+static Mode* __cdecl allModes() { return g_modes; }
+static void __cdecl freeModes(Mode*) {}
+static void testResolutions(uint8_t* code) {
+    const uint32_t sizes[][3] = {{3840, 2160, 32}, {640, 480, 32}, {1920, 1080, 32}, {1920, 1080, 32}, {512, 384, 32}, {1920, 1200, 16}, {1024, 768, 32}};
+    for (int i = 0; i < 7; ++i) {
+        g_modes[i].names[0] = 1;
+        g_modes[i].width = sizes[i][0]; g_modes[i].height = sizes[i][1]; g_modes[i].depth = sizes[i][2];
+        g_modes[i].next = i < 6 ? &g_modes[i + 1] : nullptr;
+    }
+    static void* client[0x100];
+    client[0x58 / 4] = reinterpret_cast<void*>(allModes);
+    client[0x5C / 4] = reinterpret_cast<void*>(freeModes);
+    void* before = field<void*>(code, 0x270178);
+    field<void*>(code, 0x270178) = client;
+    static uint8_t menu[0x1000];
+    reinterpret_cast<void(__fastcall*)(void*)>(code + 0x5BE50)(menu);
+    field<void*>(code, 0x270178) = before;
+    const uint32_t want[][2] = {{640, 480}, {1024, 768}, {1920, 1080}, {3840, 2160}};
+    const uint32_t count = field<uint32_t>(menu, 0xA04);
+    CHECK(count == 4);
+    auto list = field<uint32_t*>(menu, 0xA00);
+    for (uint32_t i = 0; i < count && i < 4; ++i) CHECK(list[i * 3] == want[i][0] && list[i * 3 + 1] == want[i][1]);
+    printf("resolutions: %u\n", count);
+}
+
 int main(int argc, char** argv) {
     if (argc < 5) return 2;
     if (!GetEnvironmentVariableA("ENGINE_HOST_CHILD", nullptr, 0)) return relaunch(argv[1]);
@@ -593,9 +651,15 @@ int main(int argc, char** argv) {
     host = field<void*>(peb, 8);
     field<void*>(peb, 8) = g_base;  // GetModuleHandle(NULL) now names the game
     HMODULE shell = argc > 5 ? LoadLibraryA(argv[5]) : nullptr;
+    const bool chosen = GetEnvironmentVariableA("ENGINE_HOST_LIMIT", nullptr, 0) != 0;
+    if (chosen) *reinterpret_cast<float*>(0x5D4470) = 60;  // the player's own MaxFPS
     HMODULE cres = LoadLibraryA(argv[2]);
     if (!cres) { printf("cres did not load: %lu\n", GetLastError()); return 2; }
     printf("state: %s\n", reinterpret_cast<const char*(*)()>(GetProcAddress(cres, "LocalizationState"))());
+
+    CHECK(*reinterpret_cast<float*>(0x5D4470) == (chosen ? 60 : 99));
+    testHolders();
+    if (shell) testResolutions(reinterpret_cast<uint8_t*>(shell));
 
     auto Padding = reinterpret_cast<int(*)(int, int, int)>(GetProcAddress(cres, "LocalizationPadding"));
     CHECK(Padding(1009, 1920, 1080) == 8 && Padding(1009, 1680, 1050) == 5 && Padding(1009, 1600, 1200) == 0);
