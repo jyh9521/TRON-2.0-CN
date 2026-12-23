@@ -54,6 +54,21 @@ def clean_alpha(image, box, limit):
     return image
 
 
+def bridge_rows(image, box, edge=8):
+    """Replace a box, glow included, by what lies above and below it, with the grain of the strip above."""
+    x0, y0, x1, y1 = box
+    a = np.array(image).astype(np.float32)
+    smooth = lambda part: cv2.GaussianBlur(part, (0, 0), 5, borderType=cv2.BORDER_REPLICATE).mean(0)
+    top, bottom = smooth(a[y0 - edge:y0, x0:x1]), smooth(a[y1:y1 + edge, x0:x1])
+    share = ((np.arange(y1 - y0) + 0.5) / (y1 - y0))[:, None, None]
+    calm = a[y0 - (y1 - y0):y0, x0:x1]
+    grain = calm - cv2.GaussianBlur(calm, (0, 0), 4, borderType=cv2.BORDER_REPLICATE)
+    new = top * (1 - share) + bottom * share + grain
+    fade = np.minimum(1, (np.minimum(np.arange(x1 - x0), np.arange(x1 - x0)[::-1]) + 1) / 6)[None, :, None]
+    a[y0:y1, x0:x1] = new * fade + a[y0:y1, x0:x1] * (1 - fade)
+    return Image.fromarray(a.clip(0, 255).round().astype(np.uint8), image.mode)
+
+
 def paint_alpha(image, mask, value):
     alpha = image.getchannel("A")
     alpha.paste(value, (0, 0), mask)
@@ -140,8 +155,7 @@ def cast(name, image):
 @picture(*(LAB + "COMP_%02d" % i for i in range(1, 10)))
 def transfer(name, image):
     """Narrow terminal letters with a soft bloom."""
-    box = (30, 76, 226, 110)
-    image = clean_alpha(cut_bright(image, box, 16), box, 16)
+    image = bridge_rows(image, (20, 78, 236, 109))
     text = "传输完成" if name.endswith("09") else "正在传输数据……"
     mask = layer(image.size, [Text(text, 128, 93, 23, "tech", anchor="m", spacing=2)])
     image = paint(image, blur(mask, 1.6, 0.55), (150, 158, 105))
@@ -158,7 +172,7 @@ def blue_screen(name, image):
     level = np.array(image.getchannel("A").crop(plate))
     image.putalpha(erase_rows(gray, plate, lambda a: a[..., 0] < np.percentile(level, 80) - 12).getchannel("R"))
     image = clean_alpha(image, body, 18)
-    head = layer(image.size, [Text("警告！", 129.5, 80.5, 11, "serif", 900, "m", 1)])
+    head = layer(image.size, [Text("警告！", 130.5, 79.8, 9.4, "serif", 800, "m", 2, 1.2)])
     lines = rows(["系统发生错误 0.0001xb、0.00000xb。", "系统正忙，正在等待显示“关闭程序”对话框。",
                   "你可以等待其出现，也可以重新启动计算机。"], 128, 101, 14, 11.5, face="serif", weight=700, anchor="m")
     lines += rows(["· 按任意键返回菜单并等待", "· 按下闪亮的红色紧急按钮",
@@ -258,13 +272,13 @@ def fcon(name, image):
 @picture(EVIL + "ZS-C004")
 def power_module(name, image):
     # The empty part of the plate, right of the number, covers the word line.
-    free = image.convert("RGB").crop((113, 9, 148, 18))
+    free = image.convert("RGB").crop((119, 7, 149, 17))  # clear of the last digit and its dark edge
     alpha, rgb = image.getchannel("A"), image.convert("RGB")
-    for x in (71, 106, 113):
+    for x in (71, 101, 119):
         rgb.paste(free, (x, 19))
     rgb.putalpha(alpha)
     image = rgb
-    return paint(image, layer(image.size, [Text("电源模块", 72, 23.5, 9.5, weight=800, stretch=1.3, spacing=1)]), (236, 236, 236))
+    return paint(image, layer(image.size, [Text("电源模块", 72, 23.5, 10, weight=500, stretch=1.35, spacing=1.5)]), (244, 244, 244))
 
 
 def crate_strips(image, strips, size):
@@ -282,18 +296,27 @@ def crate_strips(image, strips, size):
 
 @picture(LAB + "BOX02B")
 def oranges(name, image):
-    return crate_strips(image, (((60, 27, 196, 38), "秘密果园", 14), ((60, 102, 196, 113), "熟甜橙", 22)), 11.5)
+    return crate_strips(image, (((59, 28, 195, 40), "秘密果园", 14), ((59, 101, 195, 112), "熟甜橙", 22)), 11.5)
 
 
 @picture(LAB + "BOX02A")
 def oranges_small(name, image):
-    """The same label at about half the size: only its two strips are replaced."""
-    label = oranges(name, PICTURES_SOURCE[LAB + "BOX02B"]).convert("RGB").crop((54, 23, 204, 118)).resize((81, 51), Image.LANCZOS)
-    rgb = image.convert("RGB")
-    for box in ((3, 2, 77, 8), (3, 42, 77, 48)):
-        rgb.paste(label.crop(box), (85 + box[0], 9 + box[1]))
-    rgb.putalpha(image.getchannel("A"))
-    return rgb
+    """The same label at about half the size and paler; its two strips get a plain green of their own."""
+    rgb = np.array(image.convert("RGB")).astype(np.float32)
+    rng = np.random.default_rng(2)
+    for (x0, y0, x1, y1), text, spacing in (((87, 10, 164, 17), "秘密果园", 7), ((87, 52, 164, 58), "熟甜橙", 12)):
+        part = rgb[y0:y1, x0:x1]
+        green = np.percentile(part[1:], 70, axis=0)  # the letters are darker than the strip
+        green = cv2.GaussianBlur(green[None], (0, 0), 12, borderType=cv2.BORDER_REPLICATE)
+        rows_ = np.repeat(green, y1 - y0, 0) + rng.normal(0, 3, (y1 - y0, x1 - x0, 1))
+        if y0 == 10:
+            rows_[0] += part[0].mean(0) - green[0].mean(0)  # the soft upper edge of the strip
+        mask = np.array(layer(image.size, [Text(text, (x0 + x1) / 2, (y0 + y1 + (y0 == 10)) / 2, 7.4, "serif", 900, "m", spacing, 1.35)]))
+        ink = mask[y0:y1, x0:x1, None] / 255 * 0.8
+        rgb[y0:y1, x0:x1] = rows_ * (1 - ink) + np.array((48, 74, 56)) * ink
+    out = Image.fromarray(rgb.clip(0, 255).round().astype(np.uint8))
+    out.putalpha(image.getchannel("A"))
+    return out
 
 
 NOTICE = ("《疯狂空间》归 ENCOM 公司所有", "别想着偷走或盗版它")
@@ -316,9 +339,11 @@ def paranoids(name, image):
 @picture(LAB + "LIGHT_CYCLE_POSTER")
 def light_cycle(name, image):
     """Tall squared red letters, a white edge at the lower right and a red glow on black."""
-    box = (0, 100, 216, 153)
-    part = np.array(image.convert("RGB")).astype(int)[box[1]:box[3], box[0]:box[2]]
-    image = restore(image, box, part[..., 0] > 3, 0)
+    a = np.array(image)
+    a[90:153, :212, :3] = 0  # the letters and their glow stand on pure black
+    edge = a[153:159]
+    edge[(edge[..., 1] < 6) & (edge[..., 2] < 12), :3] = 0
+    image = Image.fromarray(a, image.mode)
     mask = layer(image.size, [Text("光轮", 104, 131, 43, "tech", anchor="m", spacing=34, stretch=1.35, grow=0.4)])
     glow = blur(mask, 4, 1.5)
     image = paint(image, ImageChops.darker(glow, Image.new("L", image.size, 255)), (92, 0, 0))
