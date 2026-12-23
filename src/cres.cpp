@@ -185,7 +185,7 @@ DWORD WINAPI hookFormatMessageA(DWORD flags, LPCVOID source, DWORD id, DWORD lan
 // ---------------------------------------------------------------- imports
 
 HMODULE WINAPI hookLoadLibraryA(LPCSTR name);
-struct ShellHooks { bool subtitles, messages, prompts, elements, resolutions; };
+struct ShellHooks { bool subtitles, messages, prompts, elements, resolutions, loading; };
 void hookShell(HMODULE shell, ShellHooks& done);
 
 bool replacePointer(void** slot, void* value) {
@@ -719,27 +719,65 @@ bool limitPictures(HMODULE engine) {
 }
 
 // The engine numbers the bound keys itself: key n reports its changes at offset n * 4. The Steam overlay
-// takes these offsets for key codes, so the 23rd key (offset 88, the code of F12) takes a screenshot.
-// That key gets offset 89. The engine divides by 4 and still finds key 22.
-constexpr DWORD kScreenshotKey = 88;
+// takes these offsets for key codes, so the 23rd key (offset 88, the code of F12) takes a screenshot, and
+// F12 itself is not reported at all. That key gets offset 89 (the engine divides by 4 and still finds
+// key 22) and F12 gets 88. The overlay sees the changes first, the engine never gets those of F12.
+constexpr DWORD kScreenshotKey = 88, kF12 = 0x580C;  // instance 58h, button
 struct DataObject { const GUID* type; DWORD offset, kind, flags; };
 struct DataFormat { DWORD size, objectSize, flags, dataSize, count; DataObject* objects; };
+struct DeviceEvent { DWORD offset, data, time, sequence, extra; };
+void* g_keyboard;       // the device with the changed format
+bool g_reportsF12;
+template <class F> F deviceMethod(void* device, size_t at) { return (*reinterpret_cast<F* const*>(device))[at / 4]; }
 HRESULT WINAPI setFormat(void* device, DataFormat* format) {
     static const GUID kKey = {0x55728220, 0xD33C, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+    using Set = HRESULT(WINAPI*)(void*, DataFormat*);
+    const Set set = deviceMethod<Set>(device, 0x2C);
+    if (g_keyboard == device) g_keyboard = nullptr;
+    g_reportsF12 = false;
+    bool moved = false, bound = false;
     for (DWORD i = 0; i < format->count; ++i) {
         DataObject& object = format->objects[i];
-        if (object.offset == kScreenshotKey && object.type && *object.type == kKey) ++object.offset;
+        if (!object.type || *object.type != kKey) continue;
+        if ((object.kind & 0xFFFFFF) == kF12) bound = true;
+        if (object.offset == kScreenshotKey) {
+            ++object.offset;
+            moved = true;
+        }
     }
-    using Set = HRESULT(WINAPI*)(void*, DataFormat*);
-    return (*reinterpret_cast<Set* const*>(device))[0x2C / 4](device, format);
+    if (!moved) return set(device, format);
+    g_keyboard = device;
+    if (!bound && format->objectSize == sizeof(DataObject)) {
+        std::vector<DataObject> objects(format->objects, format->objects + format->count);
+        objects.push_back({&kKey, kScreenshotKey, kF12, 0});
+        DataFormat larger = *format;
+        larger.count = static_cast<DWORD>(objects.size());
+        larger.objects = objects.data();
+        if (SUCCEEDED(set(device, &larger))) {
+            g_reportsF12 = true;
+            return 0;
+        }
+    }
+    return set(device, format);
 }
 // The state of all keys is read as one number per key; moves the state of that key back into place.
 HRESULT WINAPI readState(void* device, DWORD size, uint8_t* state) {
     using Get = HRESULT(WINAPI*)(void*, DWORD, void*);
-    HRESULT result = (*reinterpret_cast<Get* const*>(device))[0x24 / 4](device, size, state);
-    if (SUCCEEDED(result) && size >= kScreenshotKey + 4) {
-        static const uint8_t kMoved[] = {0x00, 0x80, 0x00, 0x00};
-        if (!memcmp(state + kScreenshotKey, kMoved, 4)) memcpy(state + kScreenshotKey, "\x80\0\0", 4);
+    HRESULT result = deviceMethod<Get>(device, 0x24)(device, size, state);
+    if (SUCCEEDED(result) && device == g_keyboard && size >= kScreenshotKey + 4) {
+        const uint8_t key[4] = {state[kScreenshotKey + 1]};
+        memcpy(state + kScreenshotKey, key, 4);
+    }
+    return result;
+}
+HRESULT WINAPI readEvents(void* device, DWORD size, DeviceEvent* events, DWORD* count, DWORD flags) {
+    using Get = HRESULT(WINAPI*)(void*, DWORD, DeviceEvent*, DWORD*, DWORD);
+    HRESULT result = deviceMethod<Get>(device, 0x28)(device, size, events, count, flags);
+    if (SUCCEEDED(result) && device == g_keyboard && g_reportsF12 && events && size == sizeof(DeviceEvent)) {
+        DWORD kept = 0;
+        for (DWORD i = 0; i < *count; ++i)
+            if (events[i].offset != kScreenshotKey) events[kept++] = events[i];
+        *count = kept;
     }
     return result;
 }
@@ -763,14 +801,31 @@ __declspec(naked) void stateHook() {
         ret 0Ch
     }
 }
+__declspec(naked) void eventsHook() {
+    __asm {
+        push [esp + 14h]
+        push [esp + 14h]
+        push [esp + 14h]
+        push [esp + 14h]
+        push [esp + 14h]
+        call readEvents
+        test eax, eax
+        ret 14h
+    }
+}
 bool moveScreenshotKey(HMODULE engine) {
     if (reinterpret_cast<uintptr_t>(engine) != kImageBase) return false;
     static const uint8_t kPlay[] = {0xFF, 0x51, 0x2C, 0x85, 0xC0, 0x74, 0x1E};         // call [ecx+2Ch]; test eax, eax
     static const uint8_t kAssign[] = {0x8B, 0x08, 0xFF, 0x51, 0x2C, 0x55, 0x8B, 0xF8};  // mov ecx, [eax]; call [ecx+2Ch]
     static const uint8_t kState[] = {0xFF, 0x52, 0x24, 0x85, 0xC0, 0x75, 0x79};        // call [edx+24h]; test eax, eax
+    static const uint8_t kEvents[] = {0xFF, 0x51, 0x28, 0x85, 0xC0, 0x74, 0x46};       // call [ecx+28h]; test eax, eax
+    static const uint8_t kAgain[] = {0xFF, 0x52, 0x28, 0x85, 0xC0, 0x74, 0x09};        // the same after the device was lost
     auto play = reinterpret_cast<uint8_t*>(0x432A4E), assign = reinterpret_cast<uint8_t*>(0x434542), state = reinterpret_cast<uint8_t*>(0x432B65);
-    if (!matches(play, kPlay, sizeof kPlay) || !matches(assign, kAssign, sizeof kAssign) || !matches(state, kState, sizeof kState)) return false;
-    return branch(state, 5, 0xE8, stateHook) && branch(play, 5, 0xE8, formatHook) && branch(assign, 5, 0xE8, formatHook);
+    auto events = reinterpret_cast<uint8_t*>(0x432024), again = reinterpret_cast<uint8_t*>(0x432061);
+    if (!matches(play, kPlay, sizeof kPlay) || !matches(assign, kAssign, sizeof kAssign) || !matches(state, kState, sizeof kState) ||
+        !matches(events, kEvents, sizeof kEvents) || !matches(again, kAgain, sizeof kAgain)) return false;
+    return branch(state, 5, 0xE8, stateHook) && branch(events, 5, 0xE8, eventsHook) && branch(again, 5, 0xE8, eventsHook) &&
+           branch(play, 5, 0xE8, formatHook) && branch(assign, 5, 0xE8, formatHook);
 }
 
 // Corrections to objects of the single-player levels, written by tools/levels.py. The engine reads a level
@@ -827,23 +882,6 @@ __declspec(naked) void propertyHook() {
         xchg edx, [esp]
         ret
     }
-}
-// The installer notes the player's choice in its record, beside the add-on.
-bool wantsLevelFixes() {
-    wchar_t path[MAX_PATH + 64];
-    DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    if (!n || n >= MAX_PATH) return false;
-    wchar_t* name = wcsrchr(path, L'\\');
-    if (!name) return false;
-    wcscpy_s(name + 1, path + _countof(path) - name - 1, L"Custom\\Mods\\Retail\\Tron2_zh-CN.install");
-    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    char text[1024];
-    DWORD size = 0;
-    ReadFile(f, text, sizeof text - 1, &size, nullptr);
-    CloseHandle(f);
-    text[size] = 0;
-    return strstr(text, "\nlevels\n") != nullptr;
 }
 bool fixLevels(HMODULE engine) {
     if (reinterpret_cast<uintptr_t>(engine) != kImageBase) return false;
@@ -1381,6 +1419,24 @@ bool fit(HMODULE shell) {
 }
 }  // namespace upgrade
 
+// While a level loads, a second thread redraws the loading screen ten times a second. Both threads load and
+// release textures, and the engine's lists of them have no lock: when one thread steps to an entry the other
+// has just taken out, it circles there for ever. The game draws the screen once before it starts that
+// thread; without the thread the picture stands still and loading has the engine for itself.
+bool stopLoadingThread(HMODULE shell) {
+    static const uint8_t kStart[] = {0x51, 0x56, 0x8B, 0xF1, 0x83, 0x7E, 0x30, 0x02, 0x74, 0x05};  // push ecx; push esi; mov esi, ecx; cmp [esi+30h], 2; je
+    static const uint8_t kDone[] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};                           // mov eax, 1; ret
+    uint8_t* start = reinterpret_cast<uint8_t*>(shell) + 0x157960;
+    if (matches(start, kDone, sizeof kDone)) return true;
+    if (!matches(start, kStart, sizeof kStart)) return false;
+    DWORD old;
+    if (!VirtualProtect(start, sizeof kDone, PAGE_EXECUTE_READWRITE, &old)) return false;
+    memcpy(start, kDone, sizeof kDone);
+    VirtualProtect(start, sizeof kDone, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), start, sizeof kDone);
+    return true;
+}
+
 // The display options only list resolutions of 4:3. With any other one the list starts at 640 by 480,
 // and leaving the screen switches to that. Lists every resolution from 640 by 480 on.
 bool listResolutions(HMODULE shell) {
@@ -1397,6 +1453,7 @@ bool listResolutions(HMODULE shell) {
 
 void hookShell(HMODULE shell, ShellHooks& done) {
     done.resolutions |= listResolutions(shell);
+    done.loading |= stopLoadingThread(shell);
     done.subtitles |= centreSubtitles(shell);
     done.messages |= alignMessages(shell);
     done.prompts |= enlargePrompts(shell);
@@ -1425,11 +1482,11 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     bool font = hookEngine(engine);
     g_drawing = hookDrawing(engine);
     bool holders = guardHolders(engine), limit = limitPictures(engine), keys = moveScreenshotKey(engine);
-    bool levels = wantsLevelFixes() && fixLevels(engine);
+    bool levels = fixLevels(engine);
     int imports = hookImports(engine);
     ShellHooks shell{};
     imports += hookLoadedGameModules(shell);
-    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d messages=%d prompts=%d elements=%d resolutions=%d holders=%d limit=%d keys=%d levels=%d words=%zu", font, imports,
-                shell.subtitles, shell.messages, shell.prompts, shell.elements, shell.resolutions, holders, limit, keys, levels, g_pairCount);
+    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d messages=%d prompts=%d elements=%d resolutions=%d holders=%d limit=%d keys=%d levels=%d loading=%d words=%zu", font, imports,
+                shell.subtitles, shell.messages, shell.prompts, shell.elements, shell.resolutions, holders, limit, keys, levels, shell.loading, g_pairCount);
     return TRUE;
 }

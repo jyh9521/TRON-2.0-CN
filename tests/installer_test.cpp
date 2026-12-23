@@ -72,9 +72,10 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(install(game, p).ok && inspect(game, p) == State::Installed && sha256File(addon) == p.sha256);
     CHECK(launcher(game) == Launcher::Changed && sha256File(library) == p.launcherSha256 && !there(game + L"\\TRON.exe.new") && !there(game + L"\\TRONC.dll.new"));
     CHECK(install(game, p).ok);  // repeated
-    CHECK(wantsLevels(game) && text(retail + L"Tron2_zh-CN.install").find("\nlevels\n") != std::string::npos);
-    CHECK(install(game, p, false).ok && !wantsLevels(game) && inspect(game, p) == State::Installed && text(retail + L"Tron2_zh-CN.install").find("levels") == std::string::npos);
-    CHECK(install(game, p).ok && wantsLevels(game));
+    // The record of 0.4.0 has one more line, the choice about the levels.
+    const std::string record = text(retail + L"Tron2_zh-CN.install");
+    write(retail + L"Tron2_zh-CN.install", record + "-\n");
+    CHECK(inspect(game, p) == State::Installed && install(game, p).ok && text(retail + L"Tron2_zh-CN.install") == record);
     CHECK(uninstall(game, p).ok && !there(addon) && !there(retail + L"Tron2_zh-CN.install") && inspect(game, p) == State::Ready);
     CHECK(sha256File(exe) == original && !there(library));
     CHECK(uninstall(game, p).ok);

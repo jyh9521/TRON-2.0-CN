@@ -40,7 +40,6 @@ std::string sha256File(const std::wstring& path);  // empty when unreadable
 Launcher launcher(const std::wstring& game);
 State inspect(const std::wstring& game, const Payload& payload);
 std::wstring describe(State state);
-bool wantsLevels(const std::wstring& game);  // the choice of the last installation; true when there is none
-Result install(const std::wstring& game, const Payload& payload, bool levels = true);
+Result install(const std::wstring& game, const Payload& payload);
 Result uninstall(const std::wstring& game, const Payload& payload);
 std::wstring findGame();

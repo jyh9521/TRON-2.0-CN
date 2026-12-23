@@ -640,14 +640,21 @@ static void testResolutions(uint8_t* code) {
 }
 
 // The engine's own code that prepares the keyboard (0x4328C0), with 30 bound keys on a keyboard, or with
-// other buttons. No key may use offset 88 (F12 to the Steam overlay); all keep their number.
+// other buttons. Offset 88 means F12 to the Steam overlay: it must be F12, no bound key; all keep their number.
 struct KeyFormat { DWORD size, objectSize, flags, dataSize, count; struct { const GUID* type; DWORD offset, kind, flags; } * objects; };
-static std::vector<DWORD> g_offsets;
+static std::vector<DWORD> g_offsets, g_kinds;
+struct KeyEvent { DWORD offset, data, time, sequence, extra; };
+static HRESULT WINAPI keyEvents(void*, DWORD, KeyEvent* events, DWORD* count, DWORD) {
+    const DWORD offsets[] = {84, 88, 89, 88, 92};
+    for (DWORD i = 0; i < 5; ++i) events[i] = {offsets[i], 0x80, i, i, 0};
+    *count = 5;
+    return 0;
+}
 static HRESULT WINAPI keyDevice1(void*) { return 0; }
 static HRESULT WINAPI keyDevice3(void*, DWORD, void*) { return 0; }
 static HRESULT WINAPI keyFormat(void*, KeyFormat* format) {
-    g_offsets.clear();
-    for (DWORD i = 0; i < format->count; ++i) g_offsets.push_back(format->objects[i].offset);
+    g_offsets.clear(); g_kinds.clear();
+    for (DWORD i = 0; i < format->count; ++i) { g_offsets.push_back(format->objects[i].offset); g_kinds.push_back(format->objects[i].kind); }
     return 0;
 }
 static HRESULT WINAPI keyState(void*, DWORD size, uint8_t* state) {
@@ -662,6 +669,7 @@ static void testKeys() {
     table[0x1C / 4] = table[0x20 / 4] = reinterpret_cast<void*>(keyDevice1);
     table[0x24 / 4] = reinterpret_cast<void*>(keyState);
     table[0x2C / 4] = reinterpret_cast<void*>(keyFormat);
+    table[0x28 / 4] = reinterpret_cast<void*>(keyEvents);
     static void* device = table;
     static uint8_t input[0x400], keys[30][0x180];
     for (bool keyboard : {true, false}) {
@@ -679,13 +687,110 @@ static void testKeys() {
             memcpy(keys[i] + 0xD4, reinterpret_cast<void*>(keyboard ? 0x58C3F0 : 0x58C400), 16);
         }
         CHECK((reinterpret_cast<int(__cdecl*)(void*)>(0x4328C0)(input) & 0xFF) == 1);
-        CHECK(g_offsets.size() == 30);
-        for (DWORD i = 0; i < g_offsets.size(); ++i) {
+        CHECK(g_offsets.size() == (keyboard ? 31u : 30u));
+        if (keyboard) CHECK(g_offsets[30] == 88 && g_kinds[30] == 0x580C);
+        // The engine's two reads of the changes: those of F12 are left out, and only on the keyboard.
+        for (uint32_t site : {0x432024u, 0x432061u}) {
+            CHECK(*reinterpret_cast<uint8_t*>(site) == 0xE8);
+            auto read = reinterpret_cast<HRESULT(WINAPI*)(void*, DWORD, KeyEvent*, DWORD*, DWORD)>(site + 5 + *reinterpret_cast<int32_t*>(site + 1));
+            KeyEvent events[8]{};
+            DWORD count = 8;
+            CHECK(read(&device, sizeof(KeyEvent), events, &count, 0) == 0 && count == (keyboard ? 3u : 5u));
+            if (keyboard) CHECK(events[0].offset == 84 && events[1].offset == 89 && events[1].sequence == 2 && events[2].offset == 92);
+        }
+        for (DWORD i = 0; i < 30; ++i) {
             CHECK(g_offsets[i] == i * 4 + (keyboard && i == 22));
             CHECK(field<void*>(input, 0x90 + g_offsets[i] / 4 * 4) == keys[i]);
             CHECK(field<float>(keys[i], 0xEC) == 128);
         }
     }
+}
+
+template <class... A> static HRESULT comCall(void* object, int index, A... args) {
+    return (*reinterpret_cast<HRESULT(WINAPI***)(void*, A...)>(object))[index](object, args...);
+}
+// The same with the real DirectInput: it has to accept the format with F12 in it.
+static void testRealKeyboard() {
+    HMODULE lib = LoadLibraryA("dinput.dll");
+    auto create = lib ? reinterpret_cast<HRESULT(WINAPI*)(HINSTANCE, DWORD, void**, void*)>(GetProcAddress(lib, "DirectInputCreateA")) : nullptr;
+    void *input = nullptr, *device = nullptr;
+    static const GUID kKeyboard = {0x6F1D2B61, 0xD5A0, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+    if (!create || create(GetModuleHandleA("kernel32.dll"), 0x0700, &input, nullptr) < 0 ||
+        comCall(input, 3, &kKeyboard, &device, static_cast<void*>(nullptr)) < 0) {
+        printf("real keyboard: not available\n");
+        return;
+    }
+    HWND window = CreateWindowA("STATIC", "", 0, 0, 0, 1, 1, nullptr, nullptr, nullptr, nullptr);
+    CHECK(comCall(device, 13, window, 2 | 8) == 0);  // non-exclusive, background
+    static uint8_t state0[0x400], keys[30][0x180];
+    field<void*>(state0, 0) = device;
+    field<uint8_t>(state0, 0x80) = 0x13;
+    field<void*>(state0, 0x8C) = keys[0];
+    for (int i = 0; i < 30; ++i) {
+        field<void*>(keys[i], 0) = keys[(i + 29) % 30];
+        field<void*>(keys[i], 4) = keys[(i + 1) % 30];
+        sprintf_s(reinterpret_cast<char*>(keys[i] + 8), 0x40, "key %d", i);
+        sprintf_s(reinterpret_cast<char*>(keys[i] + 0x6C), 0x40, "##%d", i);
+        field<DWORD>(keys[i], 0xD0) = 0x0C | (i + 2) << 8;
+        memcpy(keys[i] + 0xD4, reinterpret_cast<void*>(0x58C3F0), 16);
+    }
+    CHECK((reinterpret_cast<int(__cdecl*)(void*)>(0x4328C0)(state0) & 0xFF) == 1);
+    uint8_t pressed[120];
+    CHECK(comCall(device, 9, 120, pressed) == 0);
+    printf("real keyboard: accepted\n");
+}
+
+// Why loading must have the engine for itself: one thread releases all textures (0x466250) while another
+// loads and releases one (0x4665D0), as the loading screen's thread does.
+struct Texture { uint8_t data[0x120]; };
+static volatile LONG g_rounds, g_taken;
+static uint8_t* g_pool;
+static void addTexture(uint8_t* owner) {
+    uint8_t* t = g_pool + (InterlockedIncrement(&g_taken) & 4095) * sizeof(Texture);
+    field<uint32_t>(t, 0xF4) = 0; field<void*>(t, 0x100) = nullptr;
+    field<void*>(owner, 0) = t; field<void*>(owner, 0x14) = owner;
+    field<void*>(t, 0xF0) = t; field<void*>(t, 0xF8) = owner;
+    auto head = reinterpret_cast<uint32_t*>(0x5D5DDC);  // as at 0x465E51
+    auto node = reinterpret_cast<uint32_t*>(t + 0xE8);
+    node[0] = 0x5D5DDC;
+    node[1] = head[1];
+    *reinterpret_cast<uint32_t*>(head[1]) = reinterpret_cast<uint32_t>(node);
+    reinterpret_cast<uint32_t*>(node[0])[1] = reinterpret_cast<uint32_t>(node);
+}
+static DWORD WINAPI loadingScreen(void*) {
+    static uint8_t owner[0x68];
+    for (;;) { addTexture(owner); reinterpret_cast<void(__cdecl*)(void*)>(0x4665D0)(owner); }
+}
+static DWORD WINAPI levelLoading(void*) {
+    static uint8_t owners[50][0x68];
+    for (;;) { for (auto& o : owners) addTexture(o); reinterpret_cast<void(__cdecl*)()>(0x466250)(); InterlockedIncrement(&g_rounds); }
+}
+static int showRace(bool both) {
+    reinterpret_cast<void(__cdecl*)()>(0x465CD0)();  // empty lists
+    static uint8_t pool[4096][sizeof(Texture)];
+    g_pool = pool[0];
+    for (auto& t : pool) field<void*>(t, 0xE8) = field<void*>(t, 0xEC) = t + 0xE8;
+    DWORD old;
+    VirtualProtect(reinterpret_cast<void*>(0x424750), 1, PAGE_EXECUTE_READWRITE, &old);
+    *reinterpret_cast<uint8_t*>(0x424750) = 0xC3;  // the heap would notice the same mistake and end the program
+    HANDLE loading = CreateThread(nullptr, 0, levelLoading, nullptr, 0, nullptr);
+    if (both) CreateThread(nullptr, 0, loadingScreen, nullptr, 0, nullptr);
+    LONG before = -1;
+    for (int i = 0; i < 40; ++i) {
+        Sleep(250);
+        if (g_rounds == before) {
+            CONTEXT c{};
+            c.ContextFlags = CONTEXT_CONTROL;
+            FILETIME a, b, k, u0, u1;
+            GetThreadTimes(loading, &a, &b, &k, &u0); Sleep(1000); GetThreadTimes(loading, &a, &b, &k, &u1);
+            SuspendThread(loading); GetThreadContext(loading, &c);
+            printf("stuck after %ld rounds at %08lX, busy %lu ms of 1000\n", before, c.Eip, (u1.dwLowDateTime - u0.dwLowDateTime) / 10000);
+            return 1;
+        }
+        before = g_rounds;
+    }
+    printf("%ld rounds, not stuck\n", g_rounds);
+    return 0;
 }
 
 // Every property of every level goes through the engine's own branch, with the plug-in's hook in it.
@@ -740,7 +845,7 @@ static std::vector<std::vector<Value>> readLevel(const std::string& path) {
     }
     return result;
 }
-static void testLevels(const std::string& folder, bool on) {
+static void testLevels(const std::string& folder) {
     auto table = reinterpret_cast<uint32_t*>(0x46EB1C);
     uint32_t kept[8];
     DWORD old;
@@ -789,7 +894,7 @@ static void testLevels(const std::string& folder, bool on) {
     }
     memcpy(table, kept, sizeof kept);
     printf("levels: %d, properties: %zu, changed: %d\n", levels, properties, changed);
-    CHECK(levels > 35 && changed == (on ? 37 : 0));
+    CHECK(levels > 35 && changed == 37);
 }
 
 int main(int argc, char** argv) {
@@ -815,10 +920,25 @@ int main(int argc, char** argv) {
 
     CHECK(*reinterpret_cast<float*>(0x5D4470) == (chosen ? 60 : 99));
     testHolders();
+    if (GetEnvironmentVariableA("ENGINE_HOST_RACE", nullptr, 0)) {
+        char mode[8]{};
+        GetEnvironmentVariableA("ENGINE_HOST_RACE", mode, sizeof mode);
+        int r = showRace(mode[0] == '2');
+        fflush(stdout);
+        TerminateProcess(GetCurrentProcess(), r);
+    }
     testKeys();
+    testRealKeyboard();
     char worlds[MAX_PATH];
-    if (GetEnvironmentVariableA("ENGINE_HOST_WORLDS", worlds, sizeof worlds)) testLevels(worlds, strstr(state(), " levels=1 ") != nullptr);
-    if (shell) testResolutions(reinterpret_cast<uint8_t*>(shell));
+    if (GetEnvironmentVariableA("ENGINE_HOST_WORLDS", worlds, sizeof worlds)) testLevels(worlds);
+    if (shell) {
+        testResolutions(reinterpret_cast<uint8_t*>(shell));
+        static uint8_t screen[0x200];
+        field<uint32_t>(screen, 0x30) = 2;
+        CHECK(reinterpret_cast<int(__fastcall*)(void*)>(reinterpret_cast<uint8_t*>(shell) + 0x157960)(screen) == 1);
+        CHECK(field<uint32_t>(screen, 0x30) == 2 && !field<void*>(screen, 4));  // no thread
+        CHECK(strstr(state(), " loading=1 "));
+    }
 
     auto Padding = reinterpret_cast<int(*)(int, int, int)>(GetProcAddress(cres, "LocalizationPadding"));
     CHECK(Padding(1009, 1920, 1080) == 8 && Padding(1009, 1680, 1050) == 5 && Padding(1009, 1600, 1200) == 0);

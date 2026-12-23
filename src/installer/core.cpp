@@ -14,7 +14,6 @@ const wchar_t kFolder[] = L"\\Custom\\Mods\\Retail\\";
 const wchar_t kMod[] = L"Killer_App_Mod.REZ";
 const wchar_t kAddon[] = L"Tron2_zh-CN.rez";
 // Version, then the SHA-256 of the add-on, the launcher library and the help files; "-" for a part left alone.
-// The last line is "levels" when the player wants the corrections to the levels, else "-". The add-on reads it.
 const wchar_t kRecord[] = L"Tron2_zh-CN.install";
 const wchar_t kStaged[] = L"Tron2_zh-CN.new";
 const wchar_t kLauncher[] = L"\\TRON.exe";
@@ -414,23 +413,7 @@ wstring describe(State state) {
     return {};
 }
 
-bool wantsLevels(const wstring& game) {
-    HANDLE f = CreateFileW((game + kFolder + kRecord).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return true;
-    char b[1024];
-    DWORD n = 0;
-    ReadFile(f, b, sizeof b, &n, nullptr);
-    CloseHandle(f);
-    const string s(b, n);
-    size_t at = 0;
-    for (int line = 1; line < 6; ++line) {
-        at = s.find('\n', at);
-        if (at++ == string::npos) return true;
-    }
-    return s.compare(at, 2, "-\n") != 0;  // a record of an earlier version has no such line
-}
-
-Result install(const wstring& game, const Payload& payload, bool levels) {
+Result install(const wstring& game, const Payload& payload) {
     const State state = inspect(game, payload);
     if (state == State::NoGame || state == State::NoMod || state == State::WrongMod || state == State::Foreign) return {false, describe(state)};
     if (sha256File(game + L"\\Lithtech.exe") != kEngine) return {false, describe(State::WrongMod)};
@@ -462,7 +445,6 @@ Result install(const wstring& game, const Payload& payload, bool levels) {
     }
     string record = payload.version + "\n" + payload.sha256 + "\n" + (withLauncher ? payload.launcherSha256 : "-") + "\n";
     for (int i = 0; i < 2; ++i) record += (sha256File(game + kManuals[i].name) == payload.manualSha256[i] ? payload.manualSha256[i] : "-") + "\n";
-    record += levels ? "levels\n" : "-\n";
     if (!writeAll(folder + kRecord, record.data(), record.size())) return {false, reason(L"无法写入安装记录")};
     if (sha256File(folder + kAddon) != payload.sha256) return {false, L"写入后的文件校验失败，请重新安装"};
     if (asksForAdministrator(game) && !worksWithoutAdministrator(game))
