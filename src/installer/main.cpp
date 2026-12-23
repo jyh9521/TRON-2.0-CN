@@ -23,10 +23,11 @@ static std::wstring folder(HWND w) {
 
 static void refresh(HWND w, const wchar_t* message = nullptr) {
     const State s = inspect(folder(w), g_payload);
+    if (!message) CheckDlgButton(w, IDC_LEVELS, wantsLevels(folder(w)) ? BST_CHECKED : BST_UNCHECKED);
     SetDlgItemTextW(w, IDC_STATUS, message ? message : describe(s).c_str());
     const bool can = s == State::Ready || s == State::Installed || s == State::Incomplete || s == State::OtherVersion;
     EnableWindow(GetDlgItem(w, IDC_INSTALL), can);
-    SetDlgItemTextW(w, IDC_INSTALL, s == State::Installed || s == State::Incomplete ? L"修复(&I)" : s == State::OtherVersion ? L"更新(&I)" : L"安装(&I)");
+    SetDlgItemTextW(w, IDC_INSTALL, s == State::Installed ? L"重新安装(&I)" : s == State::Incomplete ? L"修复(&I)" : s == State::OtherVersion ? L"更新(&I)" : L"安装(&I)");
     EnableWindow(GetDlgItem(w, IDC_REMOVE), s == State::Installed || s == State::Incomplete || s == State::OtherVersion);
 }
 
@@ -73,7 +74,7 @@ static INT_PTR CALLBACK window(HWND w, UINT message, WPARAM wp, LPARAM) {
         case IDC_REMOVE: {
             const bool add = LOWORD(wp) == IDC_INSTALL;
             HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-            const Result r = add ? install(folder(w), g_payload) : uninstall(folder(w), g_payload);
+            const Result r = add ? install(folder(w), g_payload, IsDlgButtonChecked(w, IDC_LEVELS) == BST_CHECKED) : uninstall(folder(w), g_payload);
             SetCursor(old);
             refresh(w, r.text.c_str());
             MessageBoxW(w, r.text.c_str(), L"《TRON 2.0》简体中文汉化", r.ok ? MB_ICONINFORMATION : MB_ICONWARNING);

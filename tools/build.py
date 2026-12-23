@@ -79,6 +79,11 @@ def build_dll(code, original, output):
     if errors:
         fail("the catalog has errors:\n" + "\n".join(errors[:20]))
     table = {int(e["id"]): e["target"] for e in data["strings"]}
+    added = json.loads((ROOT / "locales/zh-CN/added.json").read_text(encoding="utf-8"))
+    for ident, text in added.items():
+        if int(ident) in table:
+            fail("string %s of added.json exists in the game" % ident)
+        table[int(ident)] = text
     for ident in PADDED:
         table[ident] = table[ident].lstrip("\n")
     chars = set("".join(table.values())) | set(ALWAYS)

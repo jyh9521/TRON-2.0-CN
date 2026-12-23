@@ -9,3 +9,4 @@
 #define IDC_STATUS 204
 #define IDC_INSTALL 205
 #define IDC_REMOVE 206
+#define IDC_LEVELS 207

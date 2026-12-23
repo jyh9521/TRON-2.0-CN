@@ -146,6 +146,9 @@ static void* makeText(void* font, const std::string& s, int wrap, int height) {
 static size_t length(void* poly) { return field<uint16_t*>(poly, 0x18) - field<uint16_t*>(poly, 0x14); }
 
 // Starts this program again with the game's address range already reserved.
+static HMODULE g_cres;
+static const char* state() { return reinterpret_cast<const char*(*)()>(GetProcAddress(g_cres, "LocalizationState"))(); }
+
 static int relaunch(const char* game) {
     auto d = readFile(game);
     auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(d.data() + reinterpret_cast<IMAGE_DOS_HEADER*>(d.data())->e_lfanew);
@@ -685,6 +688,110 @@ static void testKeys() {
     }
 }
 
+// Every property of every level goes through the engine's own branch, with the plug-in's hook in it.
+static uint32_t g_after;
+__declspec(naked) static void __cdecl select(void*, uint32_t, uint32_t) {  // stack of the reader, type, address
+    __asm {
+        push ebp
+        push ebx
+        push esi
+        push edi
+        mov eax, [esp + 18h]
+        mov ecx, [esp + 1Ch]
+        mov edx, [esp + 14h]
+        mov g_after, esp
+        mov esp, edx
+        jmp ecx
+    }
+}
+__declspec(naked) static void selected() {
+    __asm {
+        mov esp, g_after
+        pop edi
+        pop esi
+        pop ebx
+        pop ebp
+        ret
+    }
+}
+struct Value { std::string kind, name; uint32_t type; std::string raw; };
+static std::vector<std::vector<Value>> readLevel(const std::string& path) {
+    std::vector<std::vector<Value>> result;
+    std::vector<uint8_t> d;
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "rb") || !f) return result;
+    fseek(f, 0, SEEK_END); d.resize(ftell(f)); rewind(f);
+    if (fread(d.data(), 1, d.size(), f) != d.size()) d.clear();
+    fclose(f);
+    if (d.size() < 8 || field<uint32_t>(d.data(), 0) != 85) return result;
+    size_t at = field<uint32_t>(d.data(), 4);
+    auto text = [&] { size_t n = field<uint16_t>(d.data(), at); std::string s(reinterpret_cast<char*>(&d[at + 2]), n); at += 2 + n; return s; };
+    result.resize(field<uint32_t>(d.data(), at)); at += 4;
+    for (auto& object : result) {
+        at += 2;
+        std::string kind = text();
+        object.resize(field<uint32_t>(d.data(), at)); at += 4;
+        for (auto& v : object) {
+            v.kind = kind; v.name = text(); v.type = d[at];
+            size_t size = field<uint16_t>(d.data(), at + 5); at += 7;
+            v.raw.assign(reinterpret_cast<char*>(&d[at]), size); at += size;
+            if (!v.type) v.raw = v.raw.substr(2);
+        }
+    }
+    return result;
+}
+static void testLevels(const std::string& folder, bool on) {
+    auto table = reinterpret_cast<uint32_t*>(0x46EB1C);
+    uint32_t kept[8];
+    DWORD old;
+    VirtualProtect(table, sizeof kept, PAGE_EXECUTE_READWRITE, &old);
+    memcpy(kept, table, sizeof kept);
+    for (int i = 0; i < 8; ++i) table[i] = reinterpret_cast<uint32_t>(selected);
+    static uint8_t stack[0x10000 + 0x3000];
+    uint8_t* frame = stack + 0x10000;
+    auto resize = reinterpret_cast<void(__thiscall*)(void*, uint32_t, const uint8_t*)>(0x42FFD0);
+    int levels = 0, changed = 0;
+    size_t properties = 0;
+    std::vector<std::string> folders = {folder};
+    WIN32_FIND_DATAA find;
+    for (size_t k = 0; k < folders.size(); ++k) {
+        HANDLE h = FindFirstFileA((folders[k] + "\\*").c_str(), &find);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            std::string name = find.cFileName, path = folders[k] + "\\" + name;
+            if (name[0] == '.') continue;
+            if (find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { folders.push_back(path); continue; }
+            if (name.size() < 4 || _stricmp(name.c_str() + name.size() - 4, ".dat")) continue;
+            auto level = readLevel(path);
+            levels += !level.empty();
+            for (size_t i = 0; i < level.size(); ++i)
+                for (const Value& v : level[i]) {
+                    ++properties;
+                    const uint8_t zero = 0;
+                    resize(frame + 0x28, static_cast<uint32_t>(v.raw.size()) + 1, &zero);
+                    memcpy(field<uint8_t*>(frame, 0x28), v.raw.c_str(), v.raw.size() + 1);  // the engine ends a text with 0
+                    field<uint32_t>(frame, 0x4C) = static_cast<uint32_t>(level.size());
+                    field<uint32_t>(frame, 0x44) = static_cast<uint32_t>(i);
+                    strcpy_s(reinterpret_cast<char*>(frame + 0x2F0), 0x100, v.name.c_str());
+                    strcpy_s(reinterpret_cast<char*>(frame + 0x670), 0x100, v.kind.c_str());
+                    select(frame, v.type, 0x46E493);
+                    auto now = field<char*>(frame, 0x28);
+                    std::string after = v.type ? std::string(now, v.raw.size()) : std::string(now);
+                    std::string before = v.type ? v.raw : std::string(v.raw.c_str());
+                    if (after != before) {
+                        ++changed;
+                        std::string shown = v.type ? std::to_string(field<float>(now, 0)) : after;
+                        printf("  %s %zu %s %s = %s\n", name.c_str(), i, v.kind.c_str(), v.name.c_str(), shown.c_str());
+                    }
+                }
+        } while (FindNextFileA(h, &find));
+        FindClose(h);
+    }
+    memcpy(table, kept, sizeof kept);
+    printf("levels: %d, properties: %zu, changed: %d\n", levels, properties, changed);
+    CHECK(levels > 35 && changed == (on ? 37 : 0));
+}
+
 int main(int argc, char** argv) {
     if (argc < 5) return 2;
     if (!GetEnvironmentVariableA("ENGINE_HOST_CHILD", nullptr, 0)) return relaunch(argv[1]);
@@ -702,13 +809,15 @@ int main(int argc, char** argv) {
     HMODULE shell = argc > 5 ? LoadLibraryA(argv[5]) : nullptr;
     const bool chosen = GetEnvironmentVariableA("ENGINE_HOST_LIMIT", nullptr, 0) != 0;
     if (chosen) *reinterpret_cast<float*>(0x5D4470) = 60;  // the player's own MaxFPS
-    HMODULE cres = LoadLibraryA(argv[2]);
+    HMODULE cres = g_cres = LoadLibraryA(argv[2]);
     if (!cres) { printf("cres did not load: %lu\n", GetLastError()); return 2; }
     printf("state: %s\n", reinterpret_cast<const char*(*)()>(GetProcAddress(cres, "LocalizationState"))());
 
     CHECK(*reinterpret_cast<float*>(0x5D4470) == (chosen ? 60 : 99));
     testHolders();
     testKeys();
+    char worlds[MAX_PATH];
+    if (GetEnvironmentVariableA("ENGINE_HOST_WORLDS", worlds, sizeof worlds)) testLevels(worlds, strstr(state(), " levels=1 ") != nullptr);
     if (shell) testResolutions(reinterpret_cast<uint8_t*>(shell));
 
     auto Padding = reinterpret_cast<int(*)(int, int, int)>(GetProcAddress(cres, "LocalizationPadding"));

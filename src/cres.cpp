@@ -773,6 +773,87 @@ bool moveScreenshotKey(HMODULE engine) {
     return branch(state, 5, 0xE8, stateHook) && branch(play, 5, 0xE8, formatHook) && branch(assign, 5, 0xE8, formatHook);
 }
 
+// Corrections to objects of the single-player levels, written by tools/levels.py. The engine reads a level
+// object by object; a property is changed after it was read and before the game gets it. The files stay as
+// they are, and any other level keeps its properties because something in the comparison differs.
+struct LevelFix {
+    uint32_t objects, object;     // number of objects in the level, place of this one
+    const char *kind, *property;
+    uint32_t original;            // FNV-1a of the original value
+    const char* text;             // nullptr: a number
+    float number;
+};
+const LevelFix kLevelFixes[] = {
+#include "levels.inc"
+};
+uint32_t digest(const uint8_t* data, size_t size) {
+    uint32_t h = 2166136261u;
+    while (size--) h = (h ^ *data++) * 16777619u;
+    return h;
+}
+// frame: the stack of the engine's level reader. type: 0 text, 3 number, 6 number as integer.
+void __cdecl fixProperty(uint8_t* frame, uint32_t type) {
+    const uint32_t objects = *reinterpret_cast<uint32_t*>(frame + 0x4C), object = *reinterpret_cast<uint32_t*>(frame + 0x44);
+    for (const LevelFix& fix : kLevelFixes) {
+        if (fix.object != object || fix.objects != objects) continue;
+        if (strcmp(reinterpret_cast<char*>(frame + 0x2F0), fix.property) || strcmp(reinterpret_cast<char*>(frame + 0x670), fix.kind)) continue;
+        uint8_t*& value = *reinterpret_cast<uint8_t**>(frame + 0x28);
+        if (fix.text ? type != 0 : type != 3 && type != 6) return;
+        if (digest(value, fix.text ? strlen(reinterpret_cast<char*>(value)) : 4) != fix.original) return;
+        if (!fix.text) {
+            memcpy(value, &fix.number, 4);
+            return;
+        }
+        const uint32_t size = static_cast<uint32_t>(strlen(fix.text)) + 1;
+        const uint8_t zero = 0;
+        using Resize = void(__thiscall*)(void* array, uint32_t size, const uint8_t* fill);
+        reinterpret_cast<Resize>(0x42FFD0)(frame + 0x28, size, &zero);
+        memcpy(value, fix.text, size);
+        return;
+    }
+}
+__declspec(naked) void propertyHook() {
+    __asm {
+        pushad
+        lea ecx, [esp + 20h]
+        push eax
+        push ecx
+        call fixProperty
+        add esp, 8
+        popad
+        push edx
+        mov edx, 46EB1Ch
+        mov edx, [edx + eax * 4]
+        xchg edx, [esp]
+        ret
+    }
+}
+// The installer notes the player's choice in its record, beside the add-on.
+bool wantsLevelFixes() {
+    wchar_t path[MAX_PATH + 64];
+    DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (!n || n >= MAX_PATH) return false;
+    wchar_t* name = wcsrchr(path, L'\\');
+    if (!name) return false;
+    wcscpy_s(name + 1, path + _countof(path) - name - 1, L"Custom\\Mods\\Retail\\Tron2_zh-CN.install");
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    char text[1024];
+    DWORD size = 0;
+    ReadFile(f, text, sizeof text - 1, &size, nullptr);
+    CloseHandle(f);
+    text[size] = 0;
+    return strstr(text, "\nlevels\n") != nullptr;
+}
+bool fixLevels(HMODULE engine) {
+    if (reinterpret_cast<uintptr_t>(engine) != kImageBase) return false;
+    static const uint8_t kSelect[] = {0x83, 0xF8, 0x07, 0x0F, 0x87, 0xEE, 0x04, 0x00, 0x00, 0xFF, 0x24, 0x85, 0x1C, 0xEB, 0x46, 0x00};  // cmp eax, 7; ja; jmp [eax*4+46EB1Ch]
+    static const uint8_t kResize[] = {0x83, 0xEC, 0x08, 0x53, 0x55, 0x56, 0x8B, 0xF1, 0x8B, 0x4C, 0x24, 0x18};
+    auto select = reinterpret_cast<uint8_t*>(0x46E48A);
+    if (!matches(select, kSelect, sizeof kSelect) || !matches(reinterpret_cast<uint8_t*>(0x42FFD0), kResize, sizeof kResize)) return false;
+    return branch(select + 9, 7, 0xE9, propertyHook);
+}
+
 // The game creates its subtitles aligned to the left edge of their text box, so
 // short lines sit left of the middle in every language. Asks for centred lines.
 bool centreSubtitles(HMODULE shell) {
@@ -1344,10 +1425,11 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     bool font = hookEngine(engine);
     g_drawing = hookDrawing(engine);
     bool holders = guardHolders(engine), limit = limitPictures(engine), keys = moveScreenshotKey(engine);
+    bool levels = wantsLevelFixes() && fixLevels(engine);
     int imports = hookImports(engine);
     ShellHooks shell{};
     imports += hookLoadedGameModules(shell);
-    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d messages=%d prompts=%d elements=%d resolutions=%d holders=%d limit=%d keys=%d words=%zu", font, imports,
-                shell.subtitles, shell.messages, shell.prompts, shell.elements, shell.resolutions, holders, limit, keys, g_pairCount);
+    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d messages=%d prompts=%d elements=%d resolutions=%d holders=%d limit=%d keys=%d levels=%d words=%zu", font, imports,
+                shell.subtitles, shell.messages, shell.prompts, shell.elements, shell.resolutions, holders, limit, keys, levels, g_pairCount);
     return TRUE;
 }
