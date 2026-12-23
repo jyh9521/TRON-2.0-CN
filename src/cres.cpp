@@ -594,32 +594,41 @@ HRESULT WINAPI drawFlat(void* device, DWORD type, UINT count, void* vertices, UI
 
 // Some textures of the display come in a larger version. Their command text says "Enlarged 4", and the
 // game is told the old size, because it derives the size on the picture and texture positions from it.
-// A texture: +00h its data (header text at +2Ch) or null while it is not loaded, +24h flags.
-using TextureSize = int(__stdcall*)(void*, uint32_t*, uint32_t*);
-TextureSize g_textureSize;
-int __stdcall originalSize(void* texture, uint32_t* width, uint32_t* height) {
-    const int result = g_textureSize(texture, width, height);
-    if (result || !texture) return result;
-    auto data = static_cast<const char* const*>(texture);
-    if (!*data) reinterpret_cast<int(__cdecl*)(void*)>(0x465D80)(texture);  // the engine's own loader
-    if (*data && !strncmp(*data + 0x2C, "Enlarged ", 9)) {
-        const int factor = (*data)[0x35] - '0';
-        if (factor > 1 && factor < 9) {
-            *width /= factor;
-            *height /= factor;
-        }
+// The engine notes the size while it loads a texture and keeps it when it throws the pixels away. So the
+// old size is noted there. Nothing may load a texture to find out: the loading screen draws in a thread
+// of its own, and the engine's list of loaded textures has no lock.
+// A texture: +26h width, +28h height; its data: command text at +2Ch.
+void __cdecl noteSize(uint8_t* texture, unsigned width, unsigned height, const char* data) {
+    int factor = 1;
+    if (!strncmp(data + 0x2C, "Enlarged ", 9)) factor = data[0x35] - '0';
+    if (factor < 1 || factor > 8) factor = 1;
+    *reinterpret_cast<uint16_t*>(texture + 0x26) = static_cast<uint16_t>(width / factor);
+    *reinterpret_cast<uint16_t*>(texture + 0x28) = static_cast<uint16_t>(height / factor);
+}
+// Runs in place of the two stores in the loader. ax: width, cx: height, esi: texture.
+__declspec(naked) void sizeHook() {
+    __asm {
+        mov edx, [esp + 14h]
+        movzx eax, ax
+        movzx ecx, cx
+        push edx
+        push ecx
+        push eax
+        push esi
+        call noteSize
+        add esp, 16
+        lea ecx, [esi + 2Ch]
+        ret
     }
-    return result;
 }
 
 bool hookDrawing(HMODULE engine) {
     if (reinterpret_cast<uintptr_t>(engine) != kImageBase) return false;
-    static const uint8_t kSize[] = {0x8B, 0x44, 0x24, 0x04, 0x83, 0xEC, 0x3C, 0x85, 0xC0};
-    static const uint8_t kLoader[] = {0xB8, 0x20, 0x15, 0x00, 0x00, 0xE8};
-    static const uint8_t kText[] = {0x83, 0xC0, 0x2C, 0x8D, 0x4C, 0x24, 0x30};  // add eax, 2Ch: the header text
-    auto sizeSlot = reinterpret_cast<void**>(0x587B50);  // seventh method of the texture interface
-    if (!matches(reinterpret_cast<uint8_t*>(0x4222E0), kSize, sizeof kSize) || !matches(reinterpret_cast<uint8_t*>(0x465D80), kLoader, sizeof kLoader) ||
-        !matches(reinterpret_cast<uint8_t*>(0x465EB9), kText, sizeof kText) || *sizeSlot != reinterpret_cast<void*>(0x4222E0)) return false;
+    // mov [esi+28h], cx; lea ecx, [esi+2Ch]; mov [esi+26h], ax; and what follows in the loader
+    static const uint8_t kSize[] = {0x66, 0x89, 0x4E, 0x28, 0x8D, 0x4E, 0x2C, 0x66, 0x89, 0x46, 0x26, 0xE8};
+    static const uint8_t kText[] = {0x83, 0xC0, 0x2C, 0x8D, 0x4C, 0x24, 0x30};  // add eax, 2Ch: the command text
+    auto size = reinterpret_cast<uint8_t*>(0x465E41);
+    if (!matches(size, kSize, sizeof kSize) || !matches(reinterpret_cast<uint8_t*>(0x465EB9), kText, sizeof kText)) return false;
     constexpr uintptr_t kFirst = 0x41E070, kLast = 0x421960;
     constexpr size_t kCalls = 48;
     auto at = reinterpret_cast<uint8_t*>(kFirst);
@@ -635,8 +644,7 @@ bool hookDrawing(HMODULE engine) {
     if (n != kCalls) return false;
     for (uint8_t* site : sites)
         if (!branch(site, 6, 0xE8, reinterpret_cast<void (*)()>(drawFlat))) return false;
-    g_textureSize = reinterpret_cast<TextureSize>(0x4222E0);
-    return replacePointer(sizeSlot, reinterpret_cast<void*>(originalSize));
+    return branch(size, 11, 0xE8, sizeHook);
 }
 
 // The game creates its subtitles aligned to the left edge of their text box, so
@@ -717,7 +725,8 @@ bool enlargePrompts(HMODULE shell) {
 // numbered choices and others) have a fixed size in pixels as well, some mix it with scaled parts.
 // While such a part works, it sees a picture of about 1280 by 720 of the same shape, and
 // everything it draws is enlarged to the real picture on the way to the graphics card.
-struct Enlarged {
+// Every thread has its own state: the loading screen is drawn by another thread meanwhile.
+thread_local struct Enlarged {
     int depth;
     bool active;
     float x, y;           // real pixels per pixel the part sees

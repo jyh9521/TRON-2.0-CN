@@ -246,9 +246,45 @@ static HRESULT WINAPI deviceTwo(void*, DWORD) { return 0; }
 static HRESULT WINAPI deviceThree(void*, DWORD, DWORD) { return 0; }
 static HRESULT WINAPI deviceFour(void*, DWORD, DWORD, DWORD) { return 0; }
 static void __cdecl noTexture() {}
+// What the loading screen does in a thread of its own while a part works: draw a frame.
+static uint8_t* g_otherPart;
+static uint8_t* g_otherDrawing;
+static DWORD WINAPI drawOther(void*) {
+    method<int>(g_otherDrawing, 0x5C / 4, g_otherPart + 0x2C, 1);
+    return 0;
+}
 static void __fastcall seeScreen(void*, int) {
+    if (g_otherPart) {
+        HANDLE thread = CreateThread(nullptr, 0, drawOther, nullptr, 0, nullptr);
+        CHECK(thread && WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0);
+        if (thread) CloseHandle(thread);
+    }
     memcpy(g_seen, g_screen + 0x4C, 8);
     memcpy(g_seenScale, g_screen + 0x44, 8);
+}
+
+// Runs the changed instructions of the texture loader (0x465E41) with its registers and stack.
+static uint8_t* g_sizeNote = reinterpret_cast<uint8_t*>(0x465E41);
+static __declspec(naked) uint8_t* __cdecl runSizeNote(void*, void*, int, int) {
+    __asm {
+        push esi
+        push ebx
+        mov ebx, g_sizeNote
+        add ebx, [ebx + 1]
+        add ebx, 5
+        mov esi, [esp + 0Ch]
+        mov edx, [esp + 10h]
+        mov eax, [esp + 14h]
+        mov ecx, [esp + 18h]
+        push edx
+        sub esp, 10h
+        call ebx
+        add esp, 14h
+        mov eax, ecx
+        pop ebx
+        pop esi
+        ret
+    }
 }
 
 // The game's own armour display, through its own method table, drawn by the engine's own code.
@@ -315,6 +351,15 @@ static void testElements(uint8_t* code) {
         field<int>(drawing, 0xC) = 1;
         method<int>(drawing, 0x5C / 4, part + 0x2C, 1);
         CHECK(g_draws.size() == 1 && g_draws[0].x[0] == right - 100);
+        // So does a frame drawn by another thread while the part is at work.
+        g_draws.clear();
+        g_otherPart = part;
+        g_otherDrawing = drawing;
+        field<float>(part, 0x14) = -1;
+        method<int>(part, 5);
+        g_otherPart = nullptr;
+        CHECK(g_draws.size() == 1 && g_draws[0].x[0] == right - 100);
+        CHECK(!memcmp(before, screen, sizeof screen));
 
         g_draws.clear();
         field<float>(cross, 0x7C) = 1;
@@ -322,19 +367,22 @@ static void testElements(uint8_t* code) {
         CHECK(g_draws.size() == 1 && g_draws[0].x[1] - g_draws[0].x[0] == 40);
         CHECK(*field<float*>(code, 0x25B01) == picture.mark && *field<float*>(code, 0x25B0B) == picture.mark);
     }
-    // The size of a texture through the engine's own interface: the enlarged ones report the old size.
+    // The loader notes the old size of an enlarged texture, and the engine's own interface reports it,
+    // also when the pixels are gone: asking for the size may not load anything.
     static uint8_t texture[0x60], data[0x100];
     static Fake sizes{reinterpret_cast<void**>(0x587B38)};
-    field<uint8_t*>(texture, 0) = data;
-    field<uint16_t>(texture, 0x24) = 0x4000;  // size known
-    field<uint16_t>(texture, 0x26) = 256;
-    field<uint16_t>(texture, 0x28) = 128;
-    struct { const char* text; uint32_t width, height; } const notes[] = {{"", 256, 128}, {"DetailTex 1", 256, 128}, {"Enlarged 4", 64, 32}, {"Enlarged 2", 128, 64}};
+    CHECK(sizes.table[6] == reinterpret_cast<void*>(0x4222E0));
+    CHECK(field<uint8_t>(reinterpret_cast<void*>(0x465E41), 0) == 0xE8);
+    struct { const char* text; uint32_t width, height; } const notes[] = {{"", 256, 128}, {"DetailTex 1", 256, 128}, {"Enlarged 4", 64, 32}, {"Enlarged 2", 128, 64}, {"Enlarged 0", 256, 128}};
     for (auto& note : notes) {
         strcpy_s(reinterpret_cast<char*>(data + 0x2C), 0x80, note.text);
+        memset(texture, 0, sizeof texture);
+        CHECK(runSizeNote(texture, data, 256, 128) == texture + 0x2C);
+        field<uint16_t>(texture, 0x24) = 0x4000;  // size known
         uint32_t width = 0, height = 0;
         CHECK(reinterpret_cast<int(__stdcall*)(void*, uint32_t*, uint32_t*)>(sizes.table[6])(texture, &width, &height) == 0);
         CHECK(width == note.width && height == note.height);
+        CHECK(!field<void*>(texture, 0));
     }
     printf("enlarged parts: %zu pictures\n", _countof(pictures));
 }
