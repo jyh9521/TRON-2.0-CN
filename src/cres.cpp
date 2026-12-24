@@ -595,8 +595,7 @@ HRESULT WINAPI drawFlat(void* device, DWORD type, UINT count, void* vertices, UI
 // Some textures of the display come in a larger version. Their command text says "Enlarged 4", and the
 // game is told the old size, because it derives the size on the picture and texture positions from it.
 // The engine notes the size while it loads a texture and keeps it when it throws the pixels away. So the
-// old size is noted there. Nothing may load a texture to find out: the loading screen draws in a thread
-// of its own, and the engine's list of loaded textures has no lock.
+// old size is noted there, and nothing has to load a texture to find it out.
 // A texture: +26h width, +28h height; its data: command text at +2Ch.
 void __cdecl noteSize(uint8_t* texture, unsigned width, unsigned height, const char* data) {
     int factor = 1;
@@ -970,7 +969,7 @@ bool enlargePrompts(HMODULE shell) {
 // numbered choices and others) have a fixed size in pixels as well, some mix it with scaled parts.
 // While such a part works, it sees a picture of about 1280 by 720 of the same shape, and
 // everything it draws is enlarged to the real picture on the way to the graphics card.
-// Every thread has its own state: the loading screen is drawn by another thread meanwhile.
+// Every thread has its own state: the loading screen is drawn by another thread.
 thread_local struct Enlarged {
     int depth;
     bool active;
@@ -1419,22 +1418,185 @@ bool fit(HMODULE shell) {
 }
 }  // namespace upgrade
 
-// While a level loads, a second thread redraws the loading screen ten times a second. Both threads load and
-// release textures, and the engine's lists of them have no lock: when one thread steps to an entry the other
-// has just taken out, it circles there for ever. The game draws the screen once before it starts that
-// thread; without the thread the picture stands still and loading has the engine for itself.
-bool stopLoadingThread(HMODULE shell) {
-    static const uint8_t kStart[] = {0x51, 0x56, 0x8B, 0xF1, 0x83, 0x7E, 0x30, 0x02, 0x74, 0x05};  // push ecx; push esi; mov esi, ecx; cmp [esi+30h], 2; je
-    static const uint8_t kDone[] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};                           // mov eax, 1; ret
-    uint8_t* start = reinterpret_cast<uint8_t*>(shell) + 0x157960;
-    if (matches(start, kDone, sizeof kDone)) return true;
-    if (!matches(start, kStart, sizeof kStart)) return false;
-    DWORD old;
-    if (!VirtualProtect(start, sizeof kDone, PAGE_EXECUTE_READWRITE, &old)) return false;
-    memcpy(start, kDone, sizeof kDone);
-    VirtualProtect(start, sizeof kDone, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), start, sizeof kDone);
+// While a level loads, a second thread redraws the loading screen ten times a second. The engine is not
+// made for two threads that draw: it counts "start drawing" and "end drawing" in plain variables
+// (5D5E7Ch, 5D5E80h), and "end drawing" repeats a call until one of them is zero. When both threads change
+// a count at the same moment it never gets there, and the thread circles for ever. The enlarged display
+// above also changes the size of the picture the game sees while one of its parts draws.
+// So the two threads take turns: one frame of the loading screen, or one of the game, never both.
+// The game's thread waits for its turn (a frame of the loading screen is short), the loading screen leaves
+// a frame out instead. Neither can wait for ever: the game's thread goes on without its turn after half a
+// second, which is what the game did before.
+CRITICAL_SECTION g_frameLock;
+thread_local bool t_loadingScreen;  // this thread is the one of the loading screen
+thread_local bool t_frame;          // this thread holds g_frameLock for its frame
+thread_local bool t_withoutTurn;    // it waited in vain and draws this frame without
+thread_local int t_flipping;
+using Start3DFn = int(__cdecl*)();
+using End3DFn = int(__cdecl*)(unsigned);
+Start3DFn g_start3D;
+End3DFn g_end3D, g_flipScreen;
+const long* const g_in3D = reinterpret_cast<const long*>(0x5D5E7C);
+
+void takeFrame() {
+    if (t_loadingScreen || t_frame || t_withoutTurn) return;
+    const DWORD start = GetTickCount();
+    while (!(t_frame = TryEnterCriticalSection(&g_frameLock) != 0)) {
+        if (GetTickCount() - start >= 500) {
+            t_withoutTurn = true;
+            return;
+        }
+        Sleep(1);
+    }
+}
+void leaveFrame() {
+    t_withoutTurn = false;
+    if (!t_frame) return;
+    t_frame = false;
+    LeaveCriticalSection(&g_frameLock);
+}
+int __cdecl hookStart3D() {
+    takeFrame();
+    const int result = g_start3D();
+    if (!*g_in3D) leaveFrame();  // not started
+    return result;
+}
+int __cdecl hookEnd3D(unsigned flags) {
+    const int result = g_end3D(flags);
+    if (!t_flipping && !*g_in3D) leaveFrame();
+    return result;
+}
+int __cdecl hookFlipScreen(unsigned flags) {
+    takeFrame();
+    ++t_flipping;
+    const int result = g_flipScreen(flags);
+    --t_flipping;
+    leaveFrame();
+    return result;
+}
+
+// Start3D, End3D and FlipScreen all begin with the five bytes of "mov eax, [5D5E74h]".
+bool takeTurnsInEngine(HMODULE engine) {
+    if (reinterpret_cast<uintptr_t>(engine) != kImageBase) return false;
+    static const uint8_t kStart[] = {0xA1, 0x74, 0x5E, 0x5D, 0x00, 0x85, 0xC0, 0x75};
+    struct { uintptr_t at; void* hook; void** original; } const hooks[] = {
+        {0x494760, hookStart3D, reinterpret_cast<void**>(&g_start3D)},
+        {0x494D90, hookEnd3D, reinterpret_cast<void**>(&g_end3D)},
+        {0x494580, hookFlipScreen, reinterpret_cast<void**>(&g_flipScreen)}};
+    for (auto& h : hooks)
+        if (!matches(reinterpret_cast<uint8_t*>(h.at), kStart, sizeof kStart)) return false;
+    auto code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    if (!code) return false;
+    for (auto& h : hooks) {  // the first instruction, then on with the second
+        auto site = reinterpret_cast<uint8_t*>(h.at);
+        memcpy(code, site, 5);
+        code[5] = 0xE9;
+        const int32_t distance = static_cast<int32_t>(site + 5 - (code + 10));
+        memcpy(code + 6, &distance, 4);
+        *h.original = code;
+        code += 16;
+    }
+    FlushInstructionCache(GetCurrentProcess(), code - 48, 48);
+    for (auto& h : hooks)
+        if (!branch(reinterpret_cast<uint8_t*>(h.at), 5, 0xE9, reinterpret_cast<void (*)()>(h.hook))) return false;
     return true;
+}
+
+// The loading screen's thread: one frame (+157750h), then 100 ms of sleep, until it is told to end.
+using UpdateFn = int(__fastcall*)(void*);
+UpdateFn g_updateLoadingScreen;
+int __fastcall loadingFrame(void* screen) {
+    t_loadingScreen = true;
+    if (!TryEnterCriticalSection(&g_frameLock)) return 0;
+    const int result = g_updateLoadingScreen(screen);
+    LeaveCriticalSection(&g_frameLock);
+    return result;
+}
+bool takeTurns(HMODULE shell) {
+    if (!g_start3D) return false;
+    auto base = reinterpret_cast<uint8_t*>(shell);
+    uint8_t* call = base + 0x157723;
+    if (callsTo(call, reinterpret_cast<const uint8_t*>(loadingFrame))) return true;
+    static const uint8_t kLoop[] = {0x8B, 0xCE, 0xE8, 0x28, 0x00, 0x00, 0x00, 0x6A, 0x64, 0xFF, 0xD3};  // mov ecx, esi; call +157750h; push 100; call ebx
+    static const uint8_t kUpdate[] = {0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x30, 0x83, 0xF8, 0x03};             // push esi; mov esi, ecx; mov eax, [esi+30h]; cmp eax, 3
+    if (!matches(call - 2, kLoop, sizeof kLoop) || !matches(base + 0x157750, kUpdate, sizeof kUpdate)) return false;
+    g_updateLoadingScreen = reinterpret_cast<UpdateFn>(base + 0x157750);
+    return redirect(call, loadingFrame);
+}
+
+// The music. Windows reads the sound of the piece that plays from a thread of its own, through objects
+// of the engine (a file in the game's archives, 14h bytes: +8 the file, +0Ch the count of users, +10h
+// what opened it). When a level ends, the engine closes the music and with it everything that opened
+// files: all of these objects are closed and freed at once, whoever still uses them. Windows does still
+// use them for a moment, from its thread, and then works with freed memory: the game ends or hangs, now
+// and then, on the way into the next level.
+// Here the memory of a closed object stays for a long while: it has no file, so reading gets "failed" as
+// the engine answers it, and its count of users never gets to zero again. Reading and moving in a file
+// wait for the closing and the other way round.
+CRITICAL_SECTION g_streamLock;
+struct StreamLock {
+    StreamLock() { EnterCriticalSection(&g_streamLock); }
+    ~StreamLock() { LeaveCriticalSection(&g_streamLock); }
+};
+using StreamReadFn = HRESULT(WINAPI*)(void*, void*, ULONG, ULONG*);
+using StreamSeekFn = HRESULT(WINAPI*)(void*, LARGE_INTEGER, DWORD, ULARGE_INTEGER*);
+HRESULT WINAPI streamRead(void* stream, void* to, ULONG size, ULONG* read) {
+    StreamLock lock;
+    return reinterpret_cast<StreamReadFn>(0x4413E0)(stream, to, size, read);
+}
+HRESULT WINAPI streamSeek(void* stream, LARGE_INTEGER move, DWORD origin, ULARGE_INTEGER* position) {
+    StreamLock lock;
+    return reinterpret_cast<StreamSeekFn>(0x441480)(stream, move, origin, position);
+}
+// The three ways the engine closes such an object without asking its users.
+void __fastcall streamEnd(void* stream) {
+    StreamLock lock;
+    reinterpret_cast<void(__fastcall*)(void*)>(0x440EC0)(stream);
+}
+int __fastcall streamClose(void* stream) {
+    StreamLock lock;
+    return reinterpret_cast<int(__fastcall*)(void*)>(0x4411C0)(stream);
+}
+void* __fastcall streamDelete(void* stream, void*, int flags) {
+    StreamLock lock;
+    return reinterpret_cast<void*(__fastcall*)(void*, void*, int)>(0x441030)(stream, nullptr, flags);
+}
+// In place of the engine's "free" for such an object. The memory goes back when 4096 more have been
+// closed, several levels later.
+void __cdecl keepStream(uint8_t* stream) {
+    static uint8_t* kept[4096];
+    static size_t next;
+    StreamLock lock;
+    *reinterpret_cast<void**>(stream + 8) = nullptr;
+    *reinterpret_cast<long*>(stream + 0xC) = 0x40000000;
+    *reinterpret_cast<void**>(stream + 0x10) = nullptr;
+    uint8_t* old = kept[next];
+    kept[next] = stream;
+    next = (next + 1) % _countof(kept);
+    if (old) reinterpret_cast<void(__cdecl*)(void*)>(0x424750)(old);
+}
+bool keepStreams(HMODULE engine) {
+    if (reinterpret_cast<uintptr_t>(engine) != kImageBase) return false;
+    auto at = [](uintptr_t va) { return reinterpret_cast<uint8_t*>(va); };
+    const uintptr_t read = 0x4413E0, seek = 0x441480;
+    // free(object): after the last user, in the destructor, with all of a list (twice), after the destructor (three times)
+    const uintptr_t frees[] = {0x4413C8, 0x441195, 0x440E9A, 0x441749, 0x441C68, 0x441EA5, 0x441FD3};
+    struct { uintptr_t site, target; void* hook; } const calls[] = {
+        {0x441C62, 0x440EC0, streamEnd}, {0x441E9F, 0x440EC0, streamEnd}, {0x441FCD, 0x440EC0, streamEnd},
+        {0x44172B, 0x4411C0, streamClose}, {0x440FE9, 0x441030, streamDelete}};
+    if (!matches(at(0x588384), reinterpret_cast<const uint8_t*>(&read), 4) ||
+        !matches(at(0x58838C), reinterpret_cast<const uint8_t*>(&seek), 4))
+        return false;
+    for (uintptr_t site : frees)
+        if (!callsTo(at(site), at(0x424750))) return false;
+    for (auto& c : calls)
+        if (!callsTo(at(c.site), at(c.target))) return false;
+    for (uintptr_t site : frees)
+        if (!redirect(at(site), keepStream)) return false;
+    for (auto& c : calls)
+        if (!redirect(at(c.site), c.hook)) return false;
+    return replacePointer(reinterpret_cast<void**>(at(0x588384)), reinterpret_cast<void*>(streamRead)) &&
+           replacePointer(reinterpret_cast<void**>(at(0x58838C)), reinterpret_cast<void*>(streamSeek));
 }
 
 // The display options only list resolutions of 4:3. With any other one the list starts at 640 by 480,
@@ -1453,7 +1615,7 @@ bool listResolutions(HMODULE shell) {
 
 void hookShell(HMODULE shell, ShellHooks& done) {
     done.resolutions |= listResolutions(shell);
-    done.loading |= stopLoadingThread(shell);
+    done.loading |= takeTurns(shell);
     done.subtitles |= centreSubtitles(shell);
     done.messages |= alignMessages(shell);
     done.prompts |= enlargePrompts(shell);
@@ -1478,15 +1640,18 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                        reinterpret_cast<LPCWSTR>(&g_state), &pinned);
     loadPairs();
+    InitializeCriticalSection(&g_frameLock);
+    InitializeCriticalSection(&g_streamLock);
     HMODULE engine = GetModuleHandleW(nullptr);
     bool font = hookEngine(engine);
     g_drawing = hookDrawing(engine);
     bool holders = guardHolders(engine), limit = limitPictures(engine), keys = moveScreenshotKey(engine);
-    bool levels = fixLevels(engine);
+    bool levels = fixLevels(engine), music = keepStreams(engine);
+    takeTurnsInEngine(engine);
     int imports = hookImports(engine);
     ShellHooks shell{};
     imports += hookLoadedGameModules(shell);
-    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d messages=%d prompts=%d elements=%d resolutions=%d holders=%d limit=%d keys=%d levels=%d loading=%d words=%zu", font, imports,
-                shell.subtitles, shell.messages, shell.prompts, shell.elements, shell.resolutions, holders, limit, keys, levels, shell.loading, g_pairCount);
+    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d messages=%d prompts=%d elements=%d resolutions=%d holders=%d limit=%d keys=%d levels=%d loading=%d music=%d words=%zu", font, imports,
+                shell.subtitles, shell.messages, shell.prompts, shell.elements, shell.resolutions, holders, limit, keys, levels, shell.loading, music, g_pairCount);
     return TRUE;
 }

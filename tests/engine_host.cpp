@@ -740,57 +740,19 @@ static void testRealKeyboard() {
     printf("real keyboard: accepted\n");
 }
 
-// Why loading must have the engine for itself: one thread releases all textures (0x466250) while another
-// loads and releases one (0x4665D0), as the loading screen's thread does.
-struct Texture { uint8_t data[0x120]; };
-static volatile LONG g_rounds, g_taken;
-static uint8_t* g_pool;
-static void addTexture(uint8_t* owner) {
-    uint8_t* t = g_pool + (InterlockedIncrement(&g_taken) & 4095) * sizeof(Texture);
-    field<uint32_t>(t, 0xF4) = 0; field<void*>(t, 0x100) = nullptr;
-    field<void*>(owner, 0) = t; field<void*>(owner, 0x14) = owner;
-    field<void*>(t, 0xF0) = t; field<void*>(t, 0xF8) = owner;
-    auto head = reinterpret_cast<uint32_t*>(0x5D5DDC);  // as at 0x465E51
-    auto node = reinterpret_cast<uint32_t*>(t + 0xE8);
-    node[0] = 0x5D5DDC;
-    node[1] = head[1];
-    *reinterpret_cast<uint32_t*>(head[1]) = reinterpret_cast<uint32_t>(node);
-    reinterpret_cast<uint32_t*>(node[0])[1] = reinterpret_cast<uint32_t>(node);
-}
-static DWORD WINAPI loadingScreen(void*) {
-    static uint8_t owner[0x68];
-    for (;;) { addTexture(owner); reinterpret_cast<void(__cdecl*)(void*)>(0x4665D0)(owner); }
-}
-static DWORD WINAPI levelLoading(void*) {
-    static uint8_t owners[50][0x68];
-    for (;;) { for (auto& o : owners) addTexture(o); reinterpret_cast<void(__cdecl*)()>(0x466250)(); InterlockedIncrement(&g_rounds); }
-}
-static int showRace(bool both) {
-    reinterpret_cast<void(__cdecl*)()>(0x465CD0)();  // empty lists
-    static uint8_t pool[4096][sizeof(Texture)];
-    g_pool = pool[0];
-    for (auto& t : pool) field<void*>(t, 0xE8) = field<void*>(t, 0xEC) = t + 0xE8;
-    DWORD old;
-    VirtualProtect(reinterpret_cast<void*>(0x424750), 1, PAGE_EXECUTE_READWRITE, &old);
-    *reinterpret_cast<uint8_t*>(0x424750) = 0xC3;  // the heap would notice the same mistake and end the program
-    HANDLE loading = CreateThread(nullptr, 0, levelLoading, nullptr, 0, nullptr);
-    if (both) CreateThread(nullptr, 0, loadingScreen, nullptr, 0, nullptr);
-    LONG before = -1;
-    for (int i = 0; i < 40; ++i) {
-        Sleep(250);
-        if (g_rounds == before) {
-            CONTEXT c{};
-            c.ContextFlags = CONTEXT_CONTROL;
-            FILETIME a, b, k, u0, u1;
-            GetThreadTimes(loading, &a, &b, &k, &u0); Sleep(1000); GetThreadTimes(loading, &a, &b, &k, &u1);
-            SuspendThread(loading); GetThreadContext(loading, &c);
-            printf("stuck after %ld rounds at %08lX, busy %lu ms of 1000\n", before, c.Eip, (u1.dwLowDateTime - u0.dwLowDateTime) / 10000);
-            return 1;
-        }
-        before = g_rounds;
-    }
-    printf("%ld rounds, not stuck\n", g_rounds);
-    return 0;
+// The music's file objects: after the last user has let go, the memory stays and answers "failed".
+static void testStreams() {
+    auto stream = static_cast<uint8_t*>(reinterpret_cast<void*(__cdecl*)(size_t)>(0x424710)(0x14));
+    CHECK(stream);
+    field<uint32_t>(stream, 0) = 0x588378; field<uint32_t>(stream, 4) = 0x588368;
+    field<void*>(stream, 8) = nullptr; field<long>(stream, 0xC) = 1; field<void*>(stream, 0x10) = nullptr;
+    char data[8];
+    ULONG read = 0;
+    CHECK(comCall(stream, 2) == 0);                                  // let go: the last user
+    CHECK(field<uint32_t>(stream, 0) == 0x588378 && field<long>(stream, 0xC) > 1000);
+    CHECK(static_cast<uint32_t>(comCall(stream, 3, data, 8, &read)) == 0x80004005);  // read
+    CHECK(comCall(stream, 2) != 0 && field<uint32_t>(stream, 0) == 0x588378);       // and let go once more
+    printf("music streams: kept after the last user\n");
 }
 
 // Every property of every level goes through the engine's own branch, with the plug-in's hook in it.
@@ -920,23 +882,19 @@ int main(int argc, char** argv) {
 
     CHECK(*reinterpret_cast<float*>(0x5D4470) == (chosen ? 60 : 99));
     testHolders();
-    if (GetEnvironmentVariableA("ENGINE_HOST_RACE", nullptr, 0)) {
-        char mode[8]{};
-        GetEnvironmentVariableA("ENGINE_HOST_RACE", mode, sizeof mode);
-        int r = showRace(mode[0] == '2');
-        fflush(stdout);
-        TerminateProcess(GetCurrentProcess(), r);
-    }
+    testStreams();
     testKeys();
     testRealKeyboard();
     char worlds[MAX_PATH];
     if (GetEnvironmentVariableA("ENGINE_HOST_WORLDS", worlds, sizeof worlds)) testLevels(worlds);
     if (shell) {
         testResolutions(reinterpret_cast<uint8_t*>(shell));
-        static uint8_t screen[0x200];
-        field<uint32_t>(screen, 0x30) = 2;
-        CHECK(reinterpret_cast<int(__fastcall*)(void*)>(reinterpret_cast<uint8_t*>(shell) + 0x157960)(screen) == 1);
-        CHECK(field<uint32_t>(screen, 0x30) == 2 && !field<void*>(screen, 4));  // no thread
+        // The loading screen's thread no longer calls its frame directly.
+        const uint8_t* call = reinterpret_cast<uint8_t*>(shell) + 0x157723;
+        int32_t distance;
+        memcpy(&distance, call + 1, 4);
+        CHECK(call[0] == 0xE8 && call + 5 + distance != reinterpret_cast<uint8_t*>(shell) + 0x157750);
+        CHECK(strstr(state(), " music=1 "));
         CHECK(strstr(state(), " loading=1 "));
     }
 
