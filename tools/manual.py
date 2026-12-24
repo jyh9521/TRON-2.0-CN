@@ -207,7 +207,7 @@ def book(chm_path, folder, done, out):
         files[f.name] = data
     contents = next(n for n in files if n.lower().endswith(".hhc"))
     index = next(n for n in files if n.lower().endswith(".hhk"))
-    chm.write(out, files, title=BOOKS[chm_path.name], topic="Main_Menu.htm", contents=contents, index=index,
+    chm.write(out, files, title=BOOKS[out.name], topic="Main_Menu.htm", contents=contents, index=index,
               font="Microsoft YaHei,9,134", name=name)
     return files
 
