@@ -881,6 +881,12 @@ int main(int argc, char** argv) {
     printf("state: %s\n", reinterpret_cast<const char*(*)()>(GetProcAddress(cres, "LocalizationState"))());
 
     CHECK(*reinterpret_cast<float*>(0x5D4470) == (chosen ? 60 : 99));
+    {   // the engine's own wait is replaced: a call, then a jump past it to 40DF32
+        auto site = reinterpret_cast<uint8_t*>(0x40DE55);
+        int32_t jump;
+        memcpy(&jump, site + 6, 4);
+        CHECK(site[0] == 0xE8 && site[5] == 0xE9 && 0x40DE5F + jump == 0x40DF32);
+    }
     testHolders();
     testStreams();
     testKeys();

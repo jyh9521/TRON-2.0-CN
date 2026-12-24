@@ -4,6 +4,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <mmsystem.h>
 #include <psapi.h>
 #include <algorithm>
 #include <cmath>
@@ -708,13 +709,52 @@ bool guardHolders(HMODULE engine) {
 
 // Enemies stutter at more than about 100 pictures a second. The engine has a limit of its own, the
 // setting MaxFPS, which is off (0) by default. A value the player has set stays.
+//
+// That limit does not hold, though: for the time the picture took, the engine divides the milliseconds
+// it has been running by the frequency of the performance counter, and waits for the rest of 1/MaxFPS.
+// The wait so shrinks while the game runs, and after about 100 seconds at 99 there is none left. The
+// wait below takes the engine's place and keeps to the performance counter.
+LONGLONG g_frameDue, g_ticksPerSecond;
+HANDLE g_frameTimer;
+
+void __cdecl waitForFrame() {
+    float limit = *reinterpret_cast<float*>(0x5D4470);
+    if (!(limit > 0)) return;
+    if (limit > 1000) limit = 1000;
+    LARGE_INTEGER now;
+    if (!g_ticksPerSecond) {
+        QueryPerformanceFrequency(&now);
+        g_ticksPerSecond = now.QuadPart;
+        timeBeginPeriod(1);
+        g_frameTimer = CreateWaitableTimerExW(nullptr, nullptr, 2 /* high resolution */, TIMER_ALL_ACCESS);
+    }
+    const LONGLONG frame = static_cast<LONGLONG>(g_ticksPerSecond / static_cast<double>(limit));
+    QueryPerformanceCounter(&now);
+    if (now.QuadPart - g_frameDue > frame) g_frameDue = now.QuadPart;  // late, or the first picture: no catching up
+    // The timer wakes up to this much late; the last stretch is spent spinning.
+    const LONGLONG margin = g_ticksPerSecond / (g_frameTimer ? 2000 : 500);
+    for (LONGLONG left; (left = g_frameDue - now.QuadPart) > 0; QueryPerformanceCounter(&now)) {
+        if (left <= margin) YieldProcessor();
+        else if (g_frameTimer) {
+            LARGE_INTEGER due;
+            due.QuadPart = -((left - margin) * 10000000 / g_ticksPerSecond);
+            if (!due.QuadPart || !SetWaitableTimer(g_frameTimer, &due, 0, nullptr, nullptr, FALSE) ||
+                WaitForSingleObject(g_frameTimer, 100) != WAIT_OBJECT_0)
+                Sleep(1);
+        } else Sleep(1);
+    }
+    g_frameDue += frame;
+}
+
 bool limitPictures(HMODULE engine) {
     if (reinterpret_cast<uintptr_t>(engine) != kImageBase) return false;
     static const uint8_t kLimit[] = {0xD9, 0x05, 0x70, 0x44, 0x5D, 0x00, 0xD8, 0x1D, 0xC8, 0x73, 0x58, 0x00};  // fld [5D4470h]; fcomp [0.0]
-    if (!matches(reinterpret_cast<uint8_t*>(0x40DE55), kLimit, sizeof kLimit)) return false;
+    auto site = reinterpret_cast<uint8_t*>(0x40DE55);
+    if (!matches(site, kLimit, sizeof kLimit)) return false;
     auto limit = reinterpret_cast<float*>(0x5D4470);
     if (*limit == 0) *limit = 99;
-    return true;
+    // call waitForFrame, then past the engine's own wait (40DF32)
+    return branch(site + 5, 7, 0xE9, reinterpret_cast<void (*)()>(0x40DF32)) && branch(site, 5, 0xE8, waitForFrame);
 }
 
 // The engine numbers the bound keys itself: key n reports its changes at offset n * 4. The Steam overlay
