@@ -3,7 +3,7 @@
 《电子世界争霸战 2.0》（TRON 2.0，2003）PC 版的简体中文汉化，以插件形式装在社区现代化补丁 [Killer App Mod](https://tron.hirnschwund.net/) 1.1b 上。
 
 > [!NOTE]
-> 目前是 0.4.9 测试版。全部 29 个单人关卡已在实机上逐个载入检查，长时间的战斗和关卡中途的内容还没有看过。安装程序在 [Releases](https://github.com/jyh9521/TRON-2.0-CN/releases) 下载。文本逐条对照英文自查过一遍，还没有经人复核。已完成的检查见[验收记录](docs/ACCEPTANCE.md)。
+> 目前是 0.4.9 测试版。全部 29 个单人关卡已在实机上逐个载入检查。安装程序在 [Releases](https://github.com/jyh9521/TRON-2.0-CN/releases) 下载。已完成的检查见[验收记录](docs/ACCEPTANCE.md)。
 
 ## 安装
 
