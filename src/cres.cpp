@@ -1767,6 +1767,34 @@ bool keepCharacters(HMODULE shell) {
 }
 }  // namespace entry
 
+// With the option for dynamic lights off, the engine ignores every light object (0x54D470), also the lamps
+// that the menus put beside their models. The two original pages with a figure switch the option on while
+// they are open; the figure that Killer App Mod added to the main menu does not, and its head, which gets
+// nothing but the light of the lamp, is black. Here the lamps count whenever a list of objects is drawn,
+// which is how the menus draw. The levels are drawn in another way and keep to the option.
+using DrawListFn = bool(__fastcall*)(void*, void*, void*, int, void**, int, float);
+DrawListFn g_drawList;
+bool __fastcall drawLitList(void* self, void* edx, void* camera, int mode, void** objects, int count, float time) {
+    int& lights = *reinterpret_cast<int*>(0x5DAC2C);
+    const int option = lights;
+    lights = 1;
+    const bool drawn = g_drawList(self, edx, camera, mode, objects, count, time);
+    lights = option;
+    return drawn;
+}
+
+bool lightMenus(HMODULE engine) {
+    if (reinterpret_cast<uintptr_t>(engine) != kImageBase) return false;
+    auto call = reinterpret_cast<uint8_t*>(0x494A54);
+    static const uint8_t kArguments[] = {0x8B, 0x0D, 0x00, 0xC5, 0x5C, 0x00, 0x6A, 0x02, 0x52};  // mov ecx, [5CC500h]; push 2; push edx
+    static const uint8_t kOption[] = {0xA1, 0x2C, 0xAC, 0x5D, 0x00, 0x85, 0xC0, 0x74};           // mov eax, [5DAC2Ch]; test eax, eax; je
+    if (!matches(call - 9, kArguments, sizeof kArguments) || !callsTo(call, reinterpret_cast<uint8_t*>(0x40F430)) ||
+        !matches(reinterpret_cast<uint8_t*>(0x54D470), kOption, sizeof kOption))
+        return false;
+    g_drawList = reinterpret_cast<DrawListFn>(0x40F430);
+    return redirect(call, drawLitList);
+}
+
 void hookShell(HMODULE shell, ShellHooks& done) {
     done.resolutions |= listResolutions(shell);
     done.loading |= takeTurns(shell);
@@ -1801,12 +1829,12 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     bool font = hookEngine(engine);
     g_drawing = hookDrawing(engine);
     bool holders = guardHolders(engine), limit = limitPictures(engine), keys = moveScreenshotKey(engine);
-    bool levels = fixLevels(engine), music = keepStreams(engine);
+    bool levels = fixLevels(engine), music = keepStreams(engine), lamps = lightMenus(engine);
     takeTurnsInEngine(engine);
     int imports = hookImports(engine);
     ShellHooks shell{};
     imports += hookLoadedGameModules(shell);
-    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d messages=%d prompts=%d elements=%d resolutions=%d holders=%d limit=%d keys=%d levels=%d loading=%d music=%d names=%d words=%zu", font, imports,
-                shell.subtitles, shell.messages, shell.prompts, shell.elements, shell.resolutions, holders, limit, keys, levels, shell.loading, music, shell.names, g_pairCount);
+    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d messages=%d prompts=%d elements=%d resolutions=%d holders=%d limit=%d keys=%d levels=%d loading=%d music=%d names=%d lamps=%d words=%zu", font, imports,
+                shell.subtitles, shell.messages, shell.prompts, shell.elements, shell.resolutions, holders, limit, keys, levels, shell.loading, music, shell.names, lamps, g_pairCount);
     return TRUE;
 }

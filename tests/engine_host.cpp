@@ -861,6 +861,47 @@ static void testLevels(const std::string& folder) {
 
 // The input line for names: the game's own code types, deletes and reads text in a made-up edit line.
 static void __fastcall ignoreCall(void*, void*) {}
+// A list of objects with a lamp in it, through the engine's RenderObjects, while the option for dynamic lights is off.
+static int g_optionInside;
+static bool __fastcall drawLamp(void*, void*, void* camera, int mode, void** objects, int count, float time) {
+    CHECK(camera && mode == 2 && count == 1 && time == 0.5f);
+    g_optionInside = *reinterpret_cast<int*>(0x5DAC2C);
+    reinterpret_cast<void(__cdecl*)(void*)>(0x54D470)(objects[0]);  // what the engine does with a light it meets
+    return true;
+}
+static bool __cdecl rendererReady() { return true; }
+static void testLamps() {
+    static uint8_t camera[0x400], lamp[0x400];
+    camera[0xA8] = 5;
+    void* objects[] = {lamp};
+    int &option = *reinterpret_cast<int*>(0x5DAC2C), &lights = *reinterpret_cast<int*>(0x5DA164);
+    void*& ready = *reinterpret_cast<void**>(0x5D5EC8);
+    int& renderer = *reinterpret_cast<int*>(0x5D5E74);
+    const int oldOption = option, oldLights = lights, oldRenderer = renderer;
+    void* oldReady = ready;
+    ready = reinterpret_cast<void*>(rendererReady);
+    renderer = 1;
+    auto body = reinterpret_cast<uint8_t*>(0x40F430);
+    uint8_t kept[5];
+    DWORD old;
+    memcpy(kept, body, 5);
+    VirtualProtect(body, 5, PAGE_EXECUTE_READWRITE, &old);
+    body[0] = 0xE9;
+    *reinterpret_cast<int32_t*>(body + 1) = static_cast<int32_t>(reinterpret_cast<uint8_t*>(drawLamp) - (body + 5));
+    for (int value : {0, 1}) {
+        option = value;
+        lights = g_optionInside = 0;
+        CHECK(reinterpret_cast<int(__cdecl*)(void*, void**, int, float)>(0x4949A0)(camera, objects, 1, 0.5f) == 0);
+        CHECK(g_optionInside == 1 && lights == 1 && option == value);
+        lights = 0;  // outside of a list the option decides
+        reinterpret_cast<void(__cdecl*)(void*)>(0x54D470)(lamp);
+        CHECK(lights == value);
+    }
+    memcpy(body, kept, 5);
+    option = oldOption, lights = oldLights, renderer = oldRenderer, ready = oldReady;
+    printf("lamps: count in lists of objects\n");
+}
+
 static void testNames(uint8_t* code, void* font) {
     static void* table[0x100 / 4];
     for (auto& entry : table) entry = reinterpret_cast<void*>(ignoreCall);
@@ -966,6 +1007,7 @@ int main(int argc, char** argv) {
         CHECK(call[0] == 0xE8 && call + 5 + distance != reinterpret_cast<uint8_t*>(shell) + 0x157750);
         CHECK(strstr(state(), " music=1 "));
         CHECK(strstr(state(), " loading=1 "));
+        CHECK(strstr(state(), " lamps=1 "));
     }
 
     auto Padding = reinterpret_cast<int(*)(int, int, int)>(GetProcAddress(cres, "LocalizationPadding"));
@@ -1201,6 +1243,7 @@ int main(int argc, char** argv) {
     if (shell) testElements(reinterpret_cast<uint8_t*>(shell));
     if (shell) testObjectives(reinterpret_cast<uint8_t*>(shell), cres, font);
     if (shell) testUpgradeScreen(reinterpret_cast<uint8_t*>(shell));
+    testLamps();
     if (shell) { CHECK(strstr(state(), " names=1 ")); testNames(reinterpret_cast<uint8_t*>(shell), font); }
     // Long text is cut at 1022 characters by the engine; it must not crash.
     p = makeText(font, std::string(500, 'a') + gb(std::wstring(900, L'字').c_str()), 400, h);
