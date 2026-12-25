@@ -150,7 +150,9 @@ int main(int argc, char** argv) {
     const DWORD patience = GetEnvironmentVariableA("LOAD_LOOP_PATIENCE", number, sizeof number) ? strtoul(number, nullptr, 10) : 90;
     // The launcher's own way: the arguments are in a file in the game folder. Ours adds what the test needs.
     const std::string own = "loadloop_cmds.txt";
-    std::string arguments = readAll(game + "\\launchcmds.txt");
+    char other[MAX_PATH] = "";  // LOAD_LOOP_CMDS: a file with other arguments, for example without the plugin
+    GetEnvironmentVariableA("LOAD_LOOP_CMDS", other, sizeof other);
+    std::string arguments = readAll(other[0] ? other : game + "\\launchcmds.txt");
     for (int i = 6; i < argc; ++i) arguments += std::string(" ") + argv[i];
     if (FILE* f = fopen((game + "\\" + own).c_str(), "wb")) { fwrite(arguments.data(), 1, arguments.size(), f); fclose(f); }
     std::string command = "lithtech.exe -cmdfile " + own;
@@ -180,6 +182,7 @@ int main(int argc, char** argv) {
     }
     if (!shared) { printf("the probe does not answer\n"); TerminateProcess(game_.hProcess, 3); return 2; }
 
+    if (GetEnvironmentVariableA("LOAD_LOOP_START_ONLY", nullptr, 0)) { printf("%lu\n", game_.dwProcessId); return 0; }  // another program does the rest
     const bool profile = GetEnvironmentVariableA("LOAD_LOOP_PROFILE", nullptr, 0) != 0;
     FILE* log = fopen((folder + "\\loads.txt").c_str(), "a");
     long seen = 0, slowest = 0;

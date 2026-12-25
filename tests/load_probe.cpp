@@ -33,7 +33,9 @@ DWORD g_smoothSince, g_lastTick, g_started;
 DWORD g_stay = 4000, g_need = 10000;
 bool g_active;
 constexpr UINT kSetUp = WM_APP + 0x3A7;
+constexpr UINT kLoad = WM_APP + 0x3A9;
 constexpr UINT_PTR kTimer = 0x7E57;
+bool g_remote;  // TRON2_PROBE_REMOTE: nothing happens by itself, kLoad loads the line of the list given in wParam
 
 void startNext() {
     if (g_levels.empty()) return;
@@ -89,10 +91,16 @@ LRESULT CALLBACK probeProc(HWND window, UINT message, WPARAM w, LPARAM l) {
         SetTimer(window, kTimer, 100, nullptr);
         return 0;
     }
+    if (message == kLoad && g_remote) {
+        g_shared->loads = static_cast<LONG>(w);
+        startNext();
+        return 0;
+    }
     if (message == WM_TIMER && w == kTimer) {
         const DWORD now = GetTickCount();
         g_shared->beat = static_cast<LONG>(now);
         g_shared->state = 1;
+        if (g_remote) return 0;
         if (now - g_lastTick > 400) {  // the thread was busy: a level was loading
             if (g_started && g_lastTick && !g_shared->lastLoadMs) g_shared->lastLoadMs = static_cast<LONG>(now - g_started);
             g_smoothSince = now;
@@ -434,6 +442,7 @@ DWORD WINAPI worker(void*) {
     char path[MAX_PATH] = "", stay[16] = "";
     if (!g_shared) return 1;
     GetEnvironmentVariableA("TRON2_PROBE_LEVELS", path, sizeof path);
+    g_remote = GetEnvironmentVariableA("TRON2_PROBE_REMOTE", nullptr, 0) != 0;
     g_active = GetEnvironmentVariableA("TRON2_PROBE_ACTIVE", nullptr, 0) != 0;
     if (GetEnvironmentVariableA("TRON2_PROBE_STAY", stay, sizeof stay)) g_stay = strtoul(stay, nullptr, 10);
     if (GetEnvironmentVariableA("TRON2_PROBE_PLAY", stay, sizeof stay)) g_play = strtoul(stay, nullptr, 10);
