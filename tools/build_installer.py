@@ -9,13 +9,18 @@ installation tests run in a temporary folder.
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
+from fontTools import subset
 from PIL import Image, ImageDraw
 
+from draw_installer import draw_page
+
+TITLE = "《电子世界争霸战 2.0》简体中文汉化补丁"  # in the window, the taskbar and the properties of the file
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "src/installer"
 WORK = ROOT / "build/installer"
@@ -35,13 +40,28 @@ def icon(path):
     image.save(path, sizes=[(n, n) for n in (16, 20, 24, 32, 48, 64, 128, 256)])
 
 
+def labels(target):
+    """The title font of the game's launcher, with nothing but the letters on the buttons."""
+    text = "".join(re.findall(r'L"([^"]*)\(&', (SOURCE / "main.cpp").read_text(encoding="utf-8")) + re.findall(r'CONTROL "([^"]*)\(&', (SOURCE / "installer.rc.in").read_text(encoding="utf-8")))
+    font = subset.load_font(str(ROOT / "build/fonts/ZCOOLQingKeHuangYou-Regular.ttf"), subset.Options())
+    s = subset.Subsetter()
+    s.populate(text=text)
+    s.subset(font)
+    font.save(target)
+
+
 def cabinet(files, target):
-    ddf = target.with_suffix(".ddf")
+    """Compressing takes most of the time of a build, so a cabinet of the same files is kept."""
+    ddf, made = target.with_suffix(".ddf"), target.with_suffix(".sha256")
+    state = "".join("%s %s\n" % (name, hashlib.sha256(path.read_bytes()).hexdigest()) for name, path in files.items())
+    if target.exists() and made.exists() and made.read_text() == state + hashlib.sha256(target.read_bytes()).hexdigest():
+        return
     ddf.write_text("\n".join((
         ".Set CabinetNameTemplate=" + target.name, '.Set DiskDirectoryTemplate="%s"' % target.parent, ".Set MaxDiskSize=0",
         ".Set Cabinet=on", ".Set Compress=on", ".Set CompressionType=LZX", ".Set CompressionMemory=21",
         ".Set InfFileName=nul", ".Set RptFileName=nul", *('"%s" %s' % (path, name) for name, path in files.items()))) + "\n", encoding="ascii")
     subprocess.run(["makecab", "/F", str(ddf)], check=True, stdout=subprocess.DEVNULL)
+    made.write_text(state + hashlib.sha256(target.read_bytes()).hexdigest())
 
 
 def environment():
@@ -53,7 +73,7 @@ def environment():
 
 def compile_all():
     flags = "/nologo /std:c++17 /W4 /WX /O2 /MT /EHsc /utf-8 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601"
-    libs = "user32.lib gdi32.lib advapi32.lib ole32.lib shell32.lib setupapi.lib bcrypt.lib"
+    libs = "user32.lib gdi32.lib advapi32.lib ole32.lib shell32.lib setupapi.lib bcrypt.lib gdiplus.lib comctl32.lib"
     script = WORK / "build.cmd"
     script.write_text("\n".join((
         "@echo off", environment(), "rc /nologo installer.rc || exit /b 1",
@@ -89,6 +109,11 @@ def main():
     for f in SOURCE.iterdir():
         shutil.copy2(f, WORK / f.name)
     icon(WORK / "app.ico")
+    labels(WORK / "labels.ttf")
+    draw_page(TITLE, WORK / "page.png")
+    numbers = ",".join((a.version.split(".") + ["0"] * 4)[:4])
+    rc = (SOURCE / "installer.rc.in").read_text(encoding="utf-8")
+    (WORK / "installer.rc").write_text(rc.replace("@TITLE@", TITLE).replace("@VERSION@", a.version).replace("@NUMBERS@", numbers), encoding="utf-8")
     files = {"addon.rez": archive, "launcher.dll": library, "manual1.chm": manuals[0], "manual2.chm": manuals[1]}
     cabinet(files, WORK / "payload.cab")
     (WORK / "payload.txt").write_bytes("".join(line + "\n" for line in [a.version] + [hashlib.sha256(f.read_bytes()).hexdigest() for f in files.values()]).encode("ascii"))

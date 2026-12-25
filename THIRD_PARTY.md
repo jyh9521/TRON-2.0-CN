@@ -4,8 +4,8 @@
 |---|---|---|
 | LXGW Marker Gothic（霞鹜漫黑） | LXGW，[SIL Open Font License 1.1](https://openfontlicense.org/) | 游戏内的中文字形，读取画面和帮助文件插图 |
 | WD-XL Lubrifont SC | NightFurySL2001 等，[SIL Open Font License 1.1](https://openfontlicense.org/) | 实验室电脑屏幕，光轮海报 |
-| ZCOOL QingKe HuangYou（站酷庆科黄油体） | 站酷，[SIL Open Font License 1.1](https://openfontlicense.org/) | 读取动画，暂停标题，启动器标题和按钮 |
-| Noto Sans SC | Google、Adobe，[SIL Open Font License 1.1](https://openfontlicense.org/) | 标牌、片头字幕、启动器正文 |
+| ZCOOL QingKe HuangYou（站酷庆科黄油体） | 站酷，[SIL Open Font License 1.1](https://openfontlicense.org/) | 读取动画，暂停标题，启动器标题和按钮，安装程序标题和按钮 |
+| Noto Sans SC | Google、Adobe，[SIL Open Font License 1.1](https://openfontlicense.org/) | 标牌、片头字幕、启动器正文，安装程序说明文字 |
 | Noto Serif SC | Google、Adobe，[SIL Open Font License 1.1](https://openfontlicense.org/) | 蓝屏文字，水果箱标签 |
 | Long Cang（龙藏体） | 钟齐（ZhongQi），[SIL Open Font License 1.1](https://openfontlicense.org/) | 白板上的手写字 |
 | Killer App Mod 1.1b | [LDSO](https://tron.hirnschwund.net/) | 需要自行安装。插件里的暂停画面由它的图片重画而成 |

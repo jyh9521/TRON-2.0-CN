@@ -401,13 +401,13 @@ State inspect(const wstring& game, const Payload& payload) {
 
 wstring describe(State state) {
     switch (state) {
-    case State::NoGame: return L"这个目录里没有《TRON 2.0》，请选择游戏安装目录";
+    case State::NoGame: return L"这个目录里没有找到游戏，请选择游戏的安装目录";
     case State::NoMod: return L"没有找到 Killer App Mod，请先安装 Killer App Mod 1.1b";
     case State::WrongMod: return L"Lithtech.exe 不是 Killer App Mod 1.1b 的版本，请先安装 Killer App Mod 1.1b";
     case State::Ready: return L"可以安装";
     case State::Installed: return L"已安装这个版本";
     case State::Incomplete: return L"有部分内容缺失或已被还原，点“修复”补上";
-    case State::OtherVersion: return L"已安装其他版本，点“安装”更新";
+    case State::OtherVersion: return L"已安装其他版本，点“更新”换成这个版本";
     case State::Foreign: return L"Custom\\Mods\\Retail 里已有内容不明的 Tron2_zh-CN.rez，请先把它移走";
     }
     return {};
