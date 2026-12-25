@@ -859,6 +859,70 @@ static void testLevels(const std::string& folder) {
     CHECK(levels > 35 && changed == 37);
 }
 
+// The input line for names: the game's own code types, deletes and reads text in a made-up edit line.
+static void __fastcall ignoreCall(void*, void*) {}
+static void testNames(uint8_t* code, void* font) {
+    static void* table[0x100 / 4];
+    for (auto& entry : table) entry = reinterpret_cast<void*>(ignoreCall);
+    static uint8_t edit[0x200], parent[4];
+    static char stored[80];
+    field<void*>(edit, 0) = table;
+    field<float>(edit, 0x28) = 1;
+    field<void*>(edit, 0x44) = field<void*>(edit, 0x48) = parent;
+    field<uint8_t>(edit, 0x4C) = 16;
+    field<void*>(edit, 0x54) = makeText(font, "", 0, 16);
+    field<uint16_t>(edit, 0x58) = 39;
+    field<void*>(edit, 0x5C) = stored;
+    using Raw = struct { uint16_t *begin, *end, *limit; };
+    auto read = [&] {  // the copy the dialog hands on, and the direct one; both take the low bytes
+        Raw r{};
+        reinterpret_cast<void*(__fastcall*)(void*, void*, Raw*)>(code + 0x1CBAD0)(edit, nullptr, &r);
+        std::string out;
+        for (uint16_t* c = r.begin; c < r.end; ++c) { CHECK(*c < 0x100); out += static_cast<char>(*c); }
+        memset(stored, 0x55, sizeof stored);
+        reinterpret_cast<int(__fastcall*)(void*, void*, int)>(code + 0x1CB520)(edit, nullptr, 1);
+        CHECK(out == stored);
+        return out;
+    };
+    auto type = [&](const std::string& s) { for (char c : s) reinterpret_cast<int(__fastcall*)(void*, void*, unsigned)>(code + 0x1CC060)(edit, nullptr, static_cast<uint8_t>(c)); };
+    auto rub = [&] { reinterpret_cast<int(__fastcall*)(void*, void*, int, int)>(code + 0x1CBF50)(edit, nullptr, 8, 0); };
+    auto set = [&](const std::string& s) {
+        auto b = static_cast<uint16_t*>(calloc(64, 2));  // the game keeps it for its own small strings
+        for (size_t i = 0; i <= s.size(); ++i) b[i] = static_cast<uint8_t>(s.c_str()[i]);
+        reinterpret_cast<int(__fastcall*)(void*, void*, Raw)>(code + 0x1CB970)(edit, nullptr, Raw{b, b + s.size(), b + 64});
+    };
+    const std::string level = gb(L"程序整合");
+    set(level);
+    CHECK(read() == level && field<uint16_t>(edit, 0x5A) == 4);
+    type(" 2");
+    CHECK(read() == level + " 2" && field<uint16_t>(edit, 0x5A) == 6);
+    rub(); rub(); rub();
+    CHECK(read() == gb(L"程序整") && field<uint16_t>(edit, 0x5A) == 3);
+    set("abc"); type("d"); rub(); rub();
+    CHECK(read() == "ab" && field<uint16_t>(edit, 0x5A) == 2);
+    HKL before = GetKeyboardLayout(0);
+    ActivateKeyboardLayout(reinterpret_cast<HKL>(0x08040804), 0);
+    if (LOWORD(reinterpret_cast<uintptr_t>(GetKeyboardLayout(0))) == 0x0804) {
+        set("");
+        type(gb(L"存档一"));
+        CHECK(read() == gb(L"存档一") && field<uint16_t>(edit, 0x5A) == 3);
+        field<uint16_t>(edit, 0x5A) = 1;  // in the middle
+        type(gb(L"新"));
+        CHECK(read() == gb(L"存新档一") && field<uint16_t>(edit, 0x5A) == 2);
+        rub();
+        CHECK(read() == gb(L"存档一") && field<uint16_t>(edit, 0x5A) == 1);
+        type("\x81\x40");  // a character the font does not have
+        CHECK(read() == gb(L"存档一"));
+        set("");
+        type(gb(std::wstring(30, L'字').c_str()));
+        CHECK(read() == gb(std::wstring(19, L'字').c_str()));
+        type("xyz");
+        CHECK(read().size() == 39);
+        printf("names: typed with a Chinese keyboard\n");
+    } else printf("names: no Chinese keyboard here, typing not tested\n");
+    ActivateKeyboardLayout(before, 0);
+}
+
 int main(int argc, char** argv) {
     if (argc < 5) return 2;
     if (!GetEnvironmentVariableA("ENGINE_HOST_CHILD", nullptr, 0)) return relaunch(argv[1]);
@@ -1137,6 +1201,7 @@ int main(int argc, char** argv) {
     if (shell) testElements(reinterpret_cast<uint8_t*>(shell));
     if (shell) testObjectives(reinterpret_cast<uint8_t*>(shell), cres, font);
     if (shell) testUpgradeScreen(reinterpret_cast<uint8_t*>(shell));
+    if (shell) { CHECK(strstr(state(), " names=1 ")); testNames(reinterpret_cast<uint8_t*>(shell), font); }
     // Long text is cut at 1022 characters by the engine; it must not crash.
     p = makeText(font, std::string(500, 'a') + gb(std::wstring(900, L'字').c_str()), 400, h);
     printf("long text keeps %zu characters\n", length(p));

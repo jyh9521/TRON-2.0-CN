@@ -186,7 +186,7 @@ DWORD WINAPI hookFormatMessageA(DWORD flags, LPCVOID source, DWORD id, DWORD lan
 // ---------------------------------------------------------------- imports
 
 HMODULE WINAPI hookLoadLibraryA(LPCSTR name);
-struct ShellHooks { bool subtitles, messages, prompts, elements, resolutions, loading; };
+struct ShellHooks { bool subtitles, messages, prompts, elements, resolutions, loading, names; };
 void hookShell(HMODULE shell, ShellHooks& done);
 
 bool replacePointer(void** slot, void* value) {
@@ -1653,9 +1653,124 @@ bool listResolutions(HMODULE shell) {
     return true;
 }
 
+// The input line, for example for the name of a saved game: text object +54h, longest text +58h, cursor +5Ah.
+// The game puts one character per byte into the text, and takes the low byte of each character when it reads
+// the text back. The text object joins two bytes into one character, so only the second half of every Chinese
+// character came back, and the cursor stood behind the end of the text. The characters stay joined while the
+// player edits; they go in whole and come out as two bytes.
+namespace entry {
+using InsertFn = void(__fastcall*)(void*, void*, unsigned);
+InsertFn g_insert;
+uint8_t* g_edit;      // a first half was typed here
+unsigned g_firstHalf;  // 0: none
+
+const WideString* textOf(const uint8_t* edit) {
+    void* text = *reinterpret_cast<void* const*>(edit + 0x54);
+    if (!text) return nullptr;
+    return reinterpret_cast<const WideString*(__fastcall*)(void*)>((*reinterpret_cast<void***>(text))[0x30 / 4])(text);
+}
+uint16_t& cursor(uint8_t* edit) { return *reinterpret_cast<uint16_t*>(edit + 0x5A); }
+
+// Runs in place of the text object's "get text". The game copies the answer at once.
+const WideString* __fastcall splitText(void* text) {
+    static thread_local std::vector<uint16_t> bytes;
+    static thread_local WideString split;
+    auto joined = reinterpret_cast<const WideString*(__fastcall*)(void*)>((*reinterpret_cast<void***>(text))[0x30 / 4])(text);
+    bytes.clear();
+    for (const uint16_t* p = joined->begin; p < joined->end; ++p) {
+        if (*p > 0xFF) bytes.push_back(*p >> 8);
+        bytes.push_back(*p & 0xFF);
+    }
+    bytes.push_back(0);
+    split = {bytes.data(), bytes.data() + bytes.size() - 1, bytes.data() + bytes.size()};
+    return &split;
+}
+
+void insert(uint8_t* edit, unsigned c) {
+    const WideString* text = textOf(edit);
+    if (!text) return;
+    ptrdiff_t bytes = c > 0xFF ? 2 : 1;
+    for (const uint16_t* p = text->begin; p < text->end; ++p) bytes += *p > 0xFF ? 2 : 1;
+    if (bytes > *reinterpret_cast<uint16_t*>(edit + 0x58)) return;
+    g_insert(edit, nullptr, c);
+}
+
+// Two bytes in the code page of the keyboard, as one character of the font; 0 when the font does not have it.
+unsigned fontCode(UINT page, unsigned first, unsigned second) {
+    const char in[2] = {static_cast<char>(first), static_cast<char>(second)};
+    wchar_t wide[2];
+    char out[4];
+    BOOL lost = FALSE;
+    if (MultiByteToWideChar(page, MB_ERR_INVALID_CHARS, in, 2, wide, 2) != 1) return 0;
+    if (WideCharToMultiByte(kCodePage, WC_NO_BEST_FIT_CHARS, wide, 1, out, 4, nullptr, &lost) != 2 || lost) return 0;
+    const unsigned a = static_cast<uint8_t>(out[0]), b = static_cast<uint8_t>(out[1]);
+    return isLead(a) && isTrail(b) ? a << 8 | b : 0;
+}
+
+// Windows sends a Chinese character as two messages of one byte, in the code page of the keyboard language.
+void typed(uint8_t* edit, unsigned c, UINT page) {
+    c &= 0xFF;
+    const unsigned first = g_edit == edit ? g_firstHalf : 0;
+    g_firstHalf = 0;
+    if (first) {
+        if (unsigned whole = fontCode(page, first, c)) insert(edit, whole);
+    } else if (c >= 0x80 && IsDBCSLeadByteEx(page, static_cast<BYTE>(c))) {
+        g_edit = edit;
+        g_firstHalf = c;
+    } else {
+        insert(edit, c);
+    }
+}
+void __fastcall insertHook(uint8_t* edit, void*, unsigned c) {
+    UINT page = 0;
+    const LCID language = LOWORD(reinterpret_cast<uintptr_t>(GetKeyboardLayout(0)));
+    if (!GetLocaleInfoW(language, LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER, reinterpret_cast<LPWSTR>(&page), 2) || !page)
+        page = GetACP();
+    typed(edit, c, page);
+}
+
+// The cursor goes behind the last character. Runs after the new text is in place.
+void __cdecl placeCursor(uint8_t* edit) {
+    g_firstHalf = 0;
+    const WideString* text = textOf(edit);
+    cursor(edit) = text ? static_cast<uint16_t>(text->end - text->begin) : 0;
+}
+// In place of the store of the length of the bytes and "test ecx, ecx".
+__declspec(naked) void cursorHook() {
+    __asm {
+        pushad
+        push esi
+        call placeCursor
+        add esp, 4
+        popad
+        test ecx, ecx
+        ret
+    }
+}
+
+bool keepCharacters(HMODULE shell) {
+    auto base = reinterpret_cast<uint8_t*>(shell);
+    static const uint8_t kGet[] = {0x8B, 0x01, 0xFF, 0x50, 0x30};             // mov eax, [ecx]; call [eax+30h]
+    static const uint8_t kGetAgain[] = {0x8B, 0x11, 0x46, 0xFF, 0x52, 0x30};  // mov edx, [ecx]; inc esi; call [edx+30h]
+    static const uint8_t kCursor[] = {0x66, 0x89, 0x56, 0x5A, 0x85, 0xC9};    // mov [esi+5Ah], dx; test ecx, ecx
+    uint8_t *copy = base + 0x1CBAF8, *length = base + 0x1CB55C, *store = base + 0x1CB56D, *place = base + 0x1CBA13, *add = base + 0x1CC0FA;
+    if (!matches(copy, kGet, sizeof kGet) || !matches(length, kGet, sizeof kGet) || !matches(store, kGetAgain, sizeof kGetAgain) ||
+        !matches(place, kCursor, sizeof kCursor) || !callsTo(add, base + 0x1CBC40))
+        return false;
+    g_insert = reinterpret_cast<InsertFn>(base + 0x1CBC40);
+    if (!redirect(copy, splitText) || !redirect(length, splitText) || !branch(place, 6, 0xE8, cursorHook) || !redirect(add, insertHook)) return false;
+    DWORD old;
+    if (!branch(store, 6, 0xE8, reinterpret_cast<void (*)()>(splitText)) || !VirtualProtect(store, 6, PAGE_EXECUTE_READWRITE, &old)) return false;
+    store[5] = 0x46;  // inc esi
+    VirtualProtect(store, 6, old, &old);
+    return true;
+}
+}  // namespace entry
+
 void hookShell(HMODULE shell, ShellHooks& done) {
     done.resolutions |= listResolutions(shell);
     done.loading |= takeTurns(shell);
+    done.names |= entry::keepCharacters(shell);
     done.subtitles |= centreSubtitles(shell);
     done.messages |= alignMessages(shell);
     done.prompts |= enlargePrompts(shell);
@@ -1691,7 +1806,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     int imports = hookImports(engine);
     ShellHooks shell{};
     imports += hookLoadedGameModules(shell);
-    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d messages=%d prompts=%d elements=%d resolutions=%d holders=%d limit=%d keys=%d levels=%d loading=%d music=%d words=%zu", font, imports,
-                shell.subtitles, shell.messages, shell.prompts, shell.elements, shell.resolutions, holders, limit, keys, levels, shell.loading, music, g_pairCount);
+    _snprintf_s(g_state, _TRUNCATE, "font=%d imports=%d subtitles=%d messages=%d prompts=%d elements=%d resolutions=%d holders=%d limit=%d keys=%d levels=%d loading=%d music=%d names=%d words=%zu", font, imports,
+                shell.subtitles, shell.messages, shell.prompts, shell.elements, shell.resolutions, holders, limit, keys, levels, shell.loading, music, shell.names, g_pairCount);
     return TRUE;
 }
