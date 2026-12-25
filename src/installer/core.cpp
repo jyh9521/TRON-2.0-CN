@@ -3,6 +3,7 @@
 #include <bcrypt.h>
 #include <setupapi.h>
 #include <tlhelp32.h>
+#include <algorithm>
 #include "core.h"
 
 using std::string;
@@ -48,6 +49,11 @@ const Manual kManuals[2] = {
 const wchar_t kNew[] = L".new";
 const int kParts = 4;  // add-on, launcher library, help files
 const wchar_t* const kPacked[kParts] = {L"addon.rez", L"launcher.dll", L"manual1.chm", L"manual2.chm"};
+// The patch 1.042 brings both, and Killer App Mod asks for them too. It replaces the second with its own.
+const wchar_t kPatch[] = L"\\gamep5.rez";
+const wchar_t kShared[] = L"\\gamep6.rez";
+const char kSharedOfPatch[] = "6b8c7bbdc3d1746dc622cf88486e847b0e6102f348449246a7b821659aae6ddc";
+const wchar_t kModNotes[] = L"Uninstall\\uninstall.xml";
 const char kEngine[] = "63abeda1d8a003538811f12cecec91ef31ace229b95bb35e02042be24592a9ca";
 
 bool exists(const wstring& p) {
@@ -97,6 +103,24 @@ string readRecord(const wstring& path, int line = 1) {
     }
     s = s.substr(at, s.find('\n', at) - at);
     return s.size() == 64 ? s : string();
+}
+
+// The version that the uninstaller of Killer App Mod has noted.
+string modVersion(const wstring& path) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return {};
+    string s(static_cast<size_t>((std::min)(sizeOf(path), 4ull << 20)), 0);
+    DWORD n = 0;
+    ReadFile(f, &s[0], static_cast<DWORD>(s.size()), &n, nullptr);
+    CloseHandle(f);
+    s.resize(n);
+    size_t at = s.find("%ProductVer%</Name>");
+    if (at == string::npos || (at = s.find("<Value>", at)) == string::npos) return {};
+    s = s.substr(at + 7, 13);
+    s.resize((std::min)(s.find('<'), s.size()));
+    if (s.empty() || s.size() > 12) return {};
+    for (char c : s) if (c < '!' || c > '~') return {};
+    return s;
 }
 
 bool gameRunning() {
@@ -379,10 +403,27 @@ Launcher launcher(const wstring& game) {
     return now == kLauncherOld ? Launcher::Original : now == kLauncherNew ? Launcher::Changed : Launcher::Other;
 }
 
+Needs needs(const wstring& game) {
+    Needs n{};
+    n.game = !game.empty() && exists(game + L"\\Game.rez") && exists(game + L"\\Lithtech.exe");
+    if (!n.game) return n;
+    n.patch = sizeOf(game + kPatch) && sizeOf(game + kShared);
+    n.mod = sizeOf(game + kFolder + kMod) != 0;
+    n.overwritten = n.mod && sha256File(game + kShared) == kSharedOfPatch;
+    n.engine = sha256File(game + L"\\Lithtech.exe") == kEngine;
+    if (n.mod) n.modVersion = modVersion(game + kFolder + kModNotes);
+    return n;
+}
+
+// Why the add-on cannot be installed here, or Ready.
+static State missing(const Needs& n) {
+    return !n.game ? State::NoGame : !n.patch ? State::NoPatch : !n.mod ? State::NoMod : n.overwritten ? State::PatchAfterMod : n.engine ? State::Ready : State::WrongMod;
+}
+
 State inspect(const wstring& game, const Payload& payload) {
-    if (game.empty() || !exists(game + L"\\Game.rez") || !exists(game + L"\\Lithtech.exe")) return State::NoGame;
+    const Needs n = needs(game);
+    if (!n.game) return State::NoGame;
     const wstring folder = game + kFolder;
-    if (!sizeOf(folder + kMod)) return State::NoMod;
     if (exists(folder + kAddon)) {
         const string now = sha256File(folder + kAddon);
         if (now == payload.sha256) {
@@ -396,13 +437,15 @@ State inspect(const wstring& game, const Payload& payload) {
         }
         return !now.empty() && now == readRecord(folder + kRecord) ? State::OtherVersion : State::Foreign;
     }
-    return sha256File(game + L"\\Lithtech.exe") == kEngine ? State::Ready : State::WrongMod;
+    return missing(n);
 }
 
 wstring describe(State state) {
     switch (state) {
     case State::NoGame: return L"这个目录里没有找到游戏，请选择游戏的安装目录";
+    case State::NoPatch: return L"没有找到非官方补丁 1.042，请先安装它，再安装 Killer App Mod 1.1b";
     case State::NoMod: return L"没有找到 Killer App Mod，请先安装 Killer App Mod 1.1b";
+    case State::PatchAfterMod: return L"1.042 装在了 Killer App Mod 之后，盖掉了它的文件。请重新安装 Killer App Mod 1.1b";
     case State::WrongMod: return L"Lithtech.exe 不是 Killer App Mod 1.1b 的版本，请先安装 Killer App Mod 1.1b";
     case State::Ready: return L"可以安装";
     case State::Installed: return L"已安装这个版本";
@@ -415,8 +458,8 @@ wstring describe(State state) {
 
 Result install(const wstring& game, const Payload& payload) {
     const State state = inspect(game, payload);
-    if (state == State::NoGame || state == State::NoMod || state == State::WrongMod || state == State::Foreign) return {false, describe(state)};
-    if (sha256File(game + L"\\Lithtech.exe") != kEngine) return {false, describe(State::WrongMod)};
+    if (state == State::Foreign) return {false, describe(state)};
+    if (const State lacks = missing(needs(game)); lacks != State::Ready) return {false, describe(lacks)};
     if (gameRunning()) return {false, L"请先退出游戏和启动器"};
     const wstring folder = game + kFolder;
     const wstring staged[kParts] = {folder + kStaged, game + kLibraryStaged, game + kManuals[0].name + kNew, game + kManuals[1].name + kNew};

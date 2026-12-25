@@ -1,5 +1,5 @@
 // Drives the installer's file operations on a disposable folder.
-// usage: installer_test FOLDER LITHTECH_EXE TRON_EXE PAYLOAD_CAB PAYLOAD_TXT TRON_CHM EXPANSION_CHM STARTER_EXE
+// usage: installer_test FOLDER LITHTECH_EXE TRON_EXE PAYLOAD_CAB PAYLOAD_TXT TRON_CHM EXPANSION_CHM STARTER_EXE [GAMEP6_OF_THE_PATCH]
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <sddl.h>
@@ -52,6 +52,10 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(inspect(game, p) == State::NoGame);
     write(game + L"\\Game.rez", "x");
     write(game + L"\\Lithtech.exe", "x");
+    CHECK(inspect(game, p) == State::NoPatch && !install(game, p).ok);
+    write(game + L"\\gamep5.rez", "patch");
+    CHECK(inspect(game, p) == State::NoPatch);
+    write(game + L"\\gamep6.rez", "of the mod");
     CHECK(inspect(game, p) == State::NoMod && !install(game, p).ok);
     for (const wchar_t* d : {L"\\Custom", L"\\Custom\\Mods", L"\\Custom\\Mods\\Retail"}) CreateDirectoryW((game + d).c_str(), nullptr);
     write(retail + L"Killer_App_Mod.REZ", "");
@@ -59,7 +63,24 @@ int wmain(int argc, wchar_t** argv) {
     write(retail + L"Killer_App_Mod.REZ", "mod");
     CHECK(inspect(game, p) == State::WrongMod && !install(game, p).ok && !there(addon));
     CopyFileW(argv[2], (game + L"\\Lithtech.exe").c_str(), FALSE);
-    CHECK(inspect(game, p) == State::Ready);
+    CHECK(inspect(game, p) == State::Ready && needs(game).modVersion.empty());
+    // The version is only shown: any version, or none, leaves the add-on installable.
+    CreateDirectoryW((retail + L"Uninstall").c_str(), nullptr);
+    const std::wstring notes = retail + L"Uninstall\\uninstall.xml";
+    for (const char* version : {"v1.1b", "v1.1a"}) {
+        write(notes, std::string("<Var>\r\n<Name>%ProductVer%</Name>\r\n<Value>") + version + "</Value>\r\n</Var>");
+        CHECK(needs(game).modVersion == version && inspect(game, p) == State::Ready);
+    }
+    write(notes, "<Name>%ProductVer%</Name><Value>much longer than a version</Value>");
+    CHECK(needs(game).modVersion.empty());
+    write(notes, "<Name>%ProductVer%</Name><Value>v1");
+    CHECK(needs(game).modVersion == "v1" && inspect(game, p) == State::Ready);
+    // The patch installed once more, over Killer App Mod.
+    if (argc > 9) {
+        CopyFileW(argv[9], (game + L"\\gamep6.rez").c_str(), FALSE);
+        CHECK(needs(game).overwritten && inspect(game, p) == State::PatchAfterMod && !install(game, p).ok && !there(addon));
+        write(game + L"\\gamep6.rez", "of the mod");
+    } else printf("not tested: the patch installed after Killer App Mod\n");
     CopyFileW(argv[3], exe.c_str(), FALSE);
     const std::string original = sha256File(exe);
     CHECK(launcher(game) == Launcher::Original);
@@ -72,6 +93,11 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(install(game, p).ok && inspect(game, p) == State::Installed && sha256File(addon) == p.sha256);
     CHECK(launcher(game) == Launcher::Changed && sha256File(library) == p.launcherSha256 && !there(game + L"\\TRON.exe.new") && !there(game + L"\\TRONC.dll.new"));
     CHECK(install(game, p).ok);  // repeated
+    // Without the patch nothing is written any more, but the add-on can still be removed.
+    DeleteFileW((game + L"\\gamep5.rez").c_str());
+    CHECK(!needs(game).patch && inspect(game, p) == State::Installed && !install(game, p).ok && uninstall(game, p).ok && inspect(game, p) == State::NoPatch);
+    write(game + L"\\gamep5.rez", "patch");
+    CHECK(install(game, p).ok);
     // The record of 0.4.0 has one more line, the choice about the levels.
     const std::string record = text(retail + L"Tron2_zh-CN.install");
     write(retail + L"Tron2_zh-CN.install", record + "-\n");

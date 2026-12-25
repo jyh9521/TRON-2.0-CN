@@ -120,9 +120,10 @@ def main():
     compile_all()
     if a.engine and a.launcher and a.game:
         originals = [a.game / (name + ".en") if (a.game / (name + ".en")).exists() else a.game / name for name in MANUALS]
+        patched = [f for f in [a.game / "KAModBackups/gamep6.rez"] if f.exists()]  # kept there by Killer App Mod
         starter = original_starter(a.game / "TronLauncher.exe")
         with tempfile.TemporaryDirectory() as folder:
-            subprocess.run([str(WORK / "addon_files_test.exe"), folder, str(a.engine.resolve()), str(a.launcher.resolve()), str(WORK / "payload.cab"), str(WORK / "payload.txt"), *map(str, originals), str(starter)], check=True)
+            subprocess.run([str(WORK / "addon_files_test.exe"), folder, str(a.engine.resolve()), str(a.launcher.resolve()), str(WORK / "payload.cab"), str(WORK / "payload.txt"), *map(str, originals), str(starter), *map(str, patched)], check=True)
     target = ROOT / "dist" / ("Tron2-zh-CN-%s.exe" % a.version)
     target.parent.mkdir(exist_ok=True)
     shutil.copy2(WORK / "installer.exe", target)

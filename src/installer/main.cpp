@@ -29,6 +29,7 @@ static HBRUSH g_field;
 static double g_scale = 1;  // pixels of the window per pixel in resource.h
 static std::unique_ptr<Gdiplus::PrivateFontCollection> g_labels;
 static Tone g_tone = Tone::Plain;
+static Tone g_patch = Tone::Plain, g_mod = Tone::Plain;
 static ULONGLONG g_since;   // when the work began
 static HWND g_hot;          // the button under the mouse
 
@@ -185,6 +186,31 @@ static void paintText(HDC dc, const DRAWITEMSTRUCT& d) {
     SelectObject(dc, old);
 }
 
+// A mark, the name and, behind the tab, what was found.
+static void paintNeed(HDC dc, const DRAWITEMSTRUCT& d) {
+    const Tone tone = d.CtlID == IDC_PATCH ? g_patch : g_mod;
+    const COLORREF found = tone == Tone::Bad ? RGB(255, 170, 105) : tone == Tone::Good ? RGB(90, 215, 255) : RGB(95, 130, 155);
+    wchar_t b[256];
+    GetWindowTextW(d.hwndItem, b, 256);
+    const std::wstring all = b;
+    const size_t tab = all.find(L'\t');
+    const auto s = [](int v) { return static_cast<int>(v * g_scale + 0.5); };
+    RECT mark{0, 0, s(7), s(7)}, name = d.rcItem, state = d.rcItem;
+    OffsetRect(&mark, s(1), (d.rcItem.bottom - mark.bottom) / 2);
+    HBRUSH brush = CreateSolidBrush(found);
+    FillRect(dc, &mark, brush);
+    DeleteObject(brush);
+    name.left = s(18);
+    state.left = s(180);
+    HGDIOBJ old = SelectObject(dc, g_text);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(165, 222, 250));
+    DrawTextW(dc, all.substr(0, tab).c_str(), -1, &name, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    SetTextColor(dc, found);
+    if (tab != std::wstring::npos) DrawTextW(dc, all.c_str() + tab + 1, -1, &state, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SelectObject(dc, old);
+}
+
 static void paintItem(HWND w, const DRAWITEMSTRUCT& d) {
     const int width = d.rcItem.right, height = d.rcItem.bottom;
     HDC memory = CreateCompatibleDC(d.hDC);
@@ -195,6 +221,7 @@ static void paintItem(HWND w, const DRAWITEMSTRUCT& d) {
     MapWindowPoints(nullptr, w, reinterpret_cast<POINT*>(&place), 2);
     paintPage(memory, -place.left, -place.top);
     if (d.CtlID == IDC_STATUS || d.CtlID == IDC_VERSION) paintText(memory, d);
+    else if (d.CtlID == IDC_PATCH || d.CtlID == IDC_MOD) paintNeed(memory, d);
     else {
         Gdiplus::Graphics g(memory);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -233,7 +260,7 @@ static void arrange(HWND w) {
     g_scale = (std::min)({g_scale, (area.right - area.left) / double(whole.w), (area.bottom - area.top) / double(whole.h)});
     const Box b = scaled(whole);
     SetWindowPos(w, nullptr, (area.left + area.right - b.w) / 2, (area.top + area.bottom - b.h) / 2, b.w, b.h, SWP_NOZORDER | SWP_FRAMECHANGED);
-    const struct { int id; Box box; } places[] = {{IDC_VERSION, {R_VERSION}}, {IDC_FOLDER, {R_FOLDER}}, {IDC_BROWSE, {R_BROWSE}}, {IDC_STATUS, {R_STATUS}},
+    const struct { int id; Box box; } places[] = {{IDC_VERSION, {R_VERSION}}, {IDC_FOLDER, {R_FOLDER}}, {IDC_BROWSE, {R_BROWSE}}, {IDC_PATCH, {R_PATCH}}, {IDC_MOD, {R_MOD}}, {IDC_STATUS, {R_STATUS}},
                                                  {IDC_TRACK, {R_TRACK}}, {IDC_INSTALL, {R_INSTALL}}, {IDC_REMOVE, {R_REMOVE}}, {IDCANCEL, {R_CLOSE}},
                                                  {IDC_MINIMIZE, {R_MINIMIZE}}, {IDC_EXIT, {R_EXIT}}};
     for (const auto& p : places) {
@@ -250,7 +277,21 @@ static void say(HWND w, const std::wstring& text, Tone tone) {
     InvalidateRect(GetDlgItem(w, IDC_TRACK), nullptr, FALSE);
 }
 
+static void showNeeds(HWND w) {
+    const Needs n = needs(folder(w));
+    const std::wstring version(n.modVersion.begin(), n.modVersion.end());
+    g_patch = !n.game ? Tone::Plain : n.patch ? Tone::Good : Tone::Bad;
+    g_mod = !n.game ? Tone::Plain : n.mod && n.engine && !n.overwritten ? Tone::Good : Tone::Bad;
+    const std::wstring patch = !n.game ? L"未检测" : n.patch ? L"已安装" : L"没有安装";
+    const std::wstring mod = !n.game ? L"未检测" : !n.mod ? L"没有安装，需要 1.1b" : n.overwritten ? L"被 1.042 盖掉了一部分，需要重新安装" : !n.engine ? L"引擎文件不符，需要重新安装" :
+        version.empty() ? L"已安装，没有找到版本记录，推荐用 1.1b" : L"已安装 " + version + (version == L"v1.1b" ? L"" : L"，推荐用 1.1b");
+    SetDlgItemTextW(w, IDC_PATCH, (L"非官方补丁 1.042\t" + patch).c_str());
+    SetDlgItemTextW(w, IDC_MOD, (L"Killer App Mod\t" + mod).c_str());
+    for (int id : {IDC_PATCH, IDC_MOD}) InvalidateRect(GetDlgItem(w, id), nullptr, FALSE);
+}
+
 static void refresh(HWND w, const Result* result = nullptr) {
+    showNeeds(w);
     const State s = inspect(folder(w), g_payload);
     const bool can = s == State::Ready || s == State::Installed || s == State::Incomplete || s == State::OtherVersion;
     if (result) say(w, result->text, result->ok ? Tone::Good : Tone::Bad);

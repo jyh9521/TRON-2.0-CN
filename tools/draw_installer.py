@@ -118,7 +118,7 @@ def draw_page(title, target):
     page.add(inside, tuple(-np.log(1 - c / 255 * (1 - np.exp(-1.6))) / 1.6 for c in FIELD))
     page.add(page.mask(lambda d: d.line(field + field[:2], fill=255, width=S, joint="curve")), CYAN, 0.75)
 
-    # Lettering: the font of the launcher's titles, and its body font for the notes.
+    # Lettering: the font of the launcher's titles, and its body font for the label.
     head = ImageFont.truetype(str(FONTS / "ZCOOLQingKeHuangYou-Regular.ttf"), 46 * S)
     while head.getlength(title) > (width - 72) * S:
         head = head.font_variant(size=head.size - S)
@@ -132,7 +132,6 @@ def draw_page(title, target):
     page.add(m, CYAN, 0.8, 10)
     x, y = at["FIELD"][:2]
     page.add(page.mask(lambda d: d.text((x * S, (y - 17) * S), "游戏目录", font=small, fill=255, anchor="lm")), (0.62, 0.86, 1.0))
-    page.add(page.mask(lambda d: d.text((x * S, (y + at["FIELD"][3] + 18) * S), "需要先装好非官方补丁 1.042 和 Killer App Mod 1.1b", font=small, fill=255, anchor="lm")), (0.36, 0.56, 0.70))
 
     # A thin edge, because the window has no frame of its own.
     page.add(page.mask(lambda d: d.rectangle((0, 0, width * S - 1, height * S - 1), outline=255, width=S)), CYAN, 0.6)
