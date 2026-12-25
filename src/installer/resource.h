@@ -15,6 +15,7 @@
 #define IDC_EXIT 209
 #define IDC_PATCH 210
 #define IDC_MOD 211
+#define IDC_HOME 212
 
 // Places in the window: x, y, width, height at 96 dpi. tools/draw_installer.py reads them too.
 #define R_WINDOW 0, 0, 760, 522
@@ -29,6 +30,7 @@
 #define R_MOD 50, 322, 660, 22
 #define R_STATUS 50, 353, 660, 62
 #define R_TRACK 46, 418, 668, 14
+#define R_HOME 46, 450, 68, 24
 #define R_INSTALL 338, 438, 130, 46
 #define R_REMOVE 474, 438, 116, 46
 #define R_CLOSE 596, 438, 116, 46

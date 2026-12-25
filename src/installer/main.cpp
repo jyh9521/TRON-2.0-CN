@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <objidl.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <algorithm>
 #include <memory>
@@ -21,6 +22,8 @@ enum class Tone { Plain, Busy, Good, Bad };
 
 const UINT WM_DONE = WM_APP + 1;  // lp: the Result, to be deleted
 const COLORREF kField = RGB(3, 16, 34)  /* also in draw_installer.py */;
+
+const wchar_t kHome[] = L"https://blog.blfy.cc/";
 
 static Payload g_payload;
 static HFONT g_text;
@@ -211,6 +214,26 @@ static void paintNeed(HDC dc, const DRAWITEMSTRUCT& d) {
     SelectObject(dc, old);
 }
 
+static void paintLink(HDC dc, const DRAWITEMSTRUCT& d) {
+    wchar_t text[32];
+    GetWindowTextW(d.hwndItem, text, 32);
+    const auto s = [](int v) { return static_cast<int>(v * g_scale + 0.5); };
+    const COLORREF color = g_hot == d.hwndItem ? RGB(240, 252, 255) : RGB(90, 215, 255);
+    RECT r = d.rcItem;
+    r.left = s(4);
+    HGDIOBJ old = SelectObject(dc, g_text);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    DrawTextW(dc, text, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    DrawTextW(dc, text, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_CALCRECT);
+    SelectObject(dc, old);
+    const RECT line{r.left, d.rcItem.bottom - s(2), r.right, d.rcItem.bottom - s(2) + (std::max)(1, s(1))};
+    HBRUSH brush = CreateSolidBrush(color);
+    FillRect(dc, &line, brush);
+    if ((d.itemState & ODS_FOCUS) && !(d.itemState & ODS_NOFOCUSRECT)) FrameRect(dc, &d.rcItem, brush);
+    DeleteObject(brush);
+}
+
 static void paintItem(HWND w, const DRAWITEMSTRUCT& d) {
     const int width = d.rcItem.right, height = d.rcItem.bottom;
     HDC memory = CreateCompatibleDC(d.hDC);
@@ -222,6 +245,7 @@ static void paintItem(HWND w, const DRAWITEMSTRUCT& d) {
     paintPage(memory, -place.left, -place.top);
     if (d.CtlID == IDC_STATUS || d.CtlID == IDC_VERSION) paintText(memory, d);
     else if (d.CtlID == IDC_PATCH || d.CtlID == IDC_MOD) paintNeed(memory, d);
+    else if (d.CtlID == IDC_HOME) paintLink(memory, d);
     else {
         Gdiplus::Graphics g(memory);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -246,6 +270,9 @@ static LRESULT CALLBACK button(HWND b, UINT message, WPARAM wp, LPARAM lp, UINT_
     } else if (message == WM_MOUSELEAVE && g_hot == b) {
         g_hot = nullptr;
         InvalidateRect(b, nullptr, FALSE);
+    } else if (message == WM_SETCURSOR && GetDlgCtrlID(b) == IDC_HOME) {
+        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+        return TRUE;
     } else if (message == WM_ERASEBKGND) return 1;
     return DefSubclassProc(b, message, wp, lp);
 }
@@ -261,13 +288,13 @@ static void arrange(HWND w) {
     const Box b = scaled(whole);
     SetWindowPos(w, nullptr, (area.left + area.right - b.w) / 2, (area.top + area.bottom - b.h) / 2, b.w, b.h, SWP_NOZORDER | SWP_FRAMECHANGED);
     const struct { int id; Box box; } places[] = {{IDC_VERSION, {R_VERSION}}, {IDC_FOLDER, {R_FOLDER}}, {IDC_BROWSE, {R_BROWSE}}, {IDC_PATCH, {R_PATCH}}, {IDC_MOD, {R_MOD}}, {IDC_STATUS, {R_STATUS}},
-                                                 {IDC_TRACK, {R_TRACK}}, {IDC_INSTALL, {R_INSTALL}}, {IDC_REMOVE, {R_REMOVE}}, {IDCANCEL, {R_CLOSE}},
+                                                 {IDC_TRACK, {R_TRACK}}, {IDC_HOME, {R_HOME}}, {IDC_INSTALL, {R_INSTALL}}, {IDC_REMOVE, {R_REMOVE}}, {IDCANCEL, {R_CLOSE}},
                                                  {IDC_MINIMIZE, {R_MINIMIZE}}, {IDC_EXIT, {R_EXIT}}};
     for (const auto& p : places) {
         const Box at = scaled(p.box);
         MoveWindow(GetDlgItem(w, p.id), at.x, at.y, at.w, at.h, FALSE);
     }
-    for (int id : {IDC_BROWSE, IDC_INSTALL, IDC_REMOVE, IDCANCEL, IDC_MINIMIZE, IDC_EXIT}) SetWindowSubclass(GetDlgItem(w, id), button, 1, 0);
+    for (int id : {IDC_BROWSE, IDC_HOME, IDC_INSTALL, IDC_REMOVE, IDCANCEL, IDC_MINIMIZE, IDC_EXIT}) SetWindowSubclass(GetDlgItem(w, id), button, 1, 0);
 }
 
 static void say(HWND w, const std::wstring& text, Tone tone) {
@@ -330,6 +357,14 @@ static void browse(HWND w) {
     d->Release();
 }
 
+// Explorer hands the address to the browser with the rights of the desktop, not with those of this program.
+static void openHome(HWND w) {
+    wchar_t explorer[MAX_PATH];
+    if (!GetWindowsDirectoryW(explorer, MAX_PATH - 20)) return;
+    wcscat_s(explorer, L"\\explorer.exe");
+    ShellExecuteW(w, L"open", explorer, kHome, nullptr, SW_SHOWNORMAL);
+}
+
 static INT_PTR CALLBACK window(HWND w, UINT message, WPARAM wp, LPARAM lp) {
     switch (message) {
     case WM_INITDIALOG: {
@@ -383,12 +418,12 @@ static INT_PTR CALLBACK window(HWND w, UINT message, WPARAM wp, LPARAM lp) {
         return TRUE;
     }
     case WM_COMMAND:
-        if (g_tone == Tone::Busy && LOWORD(wp) != IDC_MINIMIZE) return TRUE;
+        if (g_tone == Tone::Busy && LOWORD(wp) != IDC_MINIMIZE && LOWORD(wp) != IDC_HOME) return TRUE;
         switch (LOWORD(wp)) {
         case IDOK: {  // Enter presses the button that has the focus
             HWND at = GetFocus();
             const int id = GetDlgCtrlID(at);
-            if (id == IDC_BROWSE || id == IDC_INSTALL || id == IDC_REMOVE || id == IDCANCEL) SendMessageW(at, BM_CLICK, 0, 0);
+            if (id == IDC_BROWSE || id == IDC_HOME || id == IDC_INSTALL || id == IDC_REMOVE || id == IDCANCEL) SendMessageW(at, BM_CLICK, 0, 0);
             return TRUE;
         }
         case IDC_FOLDER:
@@ -400,6 +435,9 @@ static INT_PTR CALLBACK window(HWND w, UINT message, WPARAM wp, LPARAM lp) {
         case IDC_INSTALL:
         case IDC_REMOVE:
             begin(w, LOWORD(wp) == IDC_INSTALL);
+            return TRUE;
+        case IDC_HOME:
+            openHome(w);
             return TRUE;
         case IDC_MINIMIZE:
             ShowWindow(w, SW_MINIMIZE);
