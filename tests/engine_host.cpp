@@ -862,10 +862,8 @@ static void testLevels(const std::string& folder) {
 // The input line for names: the game's own code types, deletes and reads text in a made-up edit line.
 static void __fastcall ignoreCall(void*, void*) {}
 // A list of objects with a lamp in it, through the engine's RenderObjects, while the option for dynamic lights is off.
-static int g_optionInside;
 static bool __fastcall drawLamp(void*, void*, void* camera, int mode, void** objects, int count, float time) {
     CHECK(camera && mode == 2 && count == 1 && time == 0.5f);
-    g_optionInside = *reinterpret_cast<int*>(0x5DAC2C);
     reinterpret_cast<void(__cdecl*)(void*)>(0x54D470)(objects[0]);  // what the engine does with a light it meets
     return true;
 }
@@ -890,9 +888,9 @@ static void testLamps() {
     *reinterpret_cast<int32_t*>(body + 1) = static_cast<int32_t>(reinterpret_cast<uint8_t*>(drawLamp) - (body + 5));
     for (int value : {0, 1}) {
         option = value;
-        lights = g_optionInside = 0;
+        lights = 0;
         CHECK(reinterpret_cast<int(__cdecl*)(void*, void**, int, float)>(0x4949A0)(camera, objects, 1, 0.5f) == 0);
-        CHECK(g_optionInside == 1 && lights == 1 && option == value);
+        CHECK(lights == 1 && option == value);
         lights = 0;  // outside of a list the option decides
         reinterpret_cast<void(__cdecl*)(void*)>(0x54D470)(lamp);
         CHECK(lights == value);
@@ -941,27 +939,57 @@ static void testNames(uint8_t* code, void* font) {
     CHECK(read() == gb(L"程序整") && field<uint16_t>(edit, 0x5A) == 3);
     set("abc"); type("d"); rub(); rub();
     CHECK(read() == "ab" && field<uint16_t>(edit, 0x5A) == 2);
-    HKL before = GetKeyboardLayout(0);
-    ActivateKeyboardLayout(reinterpret_cast<HKL>(0x08040804), 0);
-    if (LOWORD(reinterpret_cast<uintptr_t>(GetKeyboardLayout(0))) == 0x0804) {
+    auto system = [](const wchar_t* t) {  // as Windows sends it: in the code page of the system
+        char out[128];
+        BOOL lost = FALSE;
+        WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, t, -1, out, sizeof out, nullptr, &lost);
+        return lost ? std::string() : std::string(out);
+    };
+    if (!system(L"中文字一新").empty()) {
         set("");
-        type(gb(L"存档一"));
-        CHECK(read() == gb(L"存档一") && field<uint16_t>(edit, 0x5A) == 3);
+        type(system(L"中文一"));
+        CHECK(read() == gb(L"中文一") && field<uint16_t>(edit, 0x5A) == 3);
         field<uint16_t>(edit, 0x5A) = 1;  // in the middle
-        type(gb(L"新"));
-        CHECK(read() == gb(L"存新档一") && field<uint16_t>(edit, 0x5A) == 2);
+        type(system(L"新"));
+        CHECK(read() == gb(L"中新文一") && field<uint16_t>(edit, 0x5A) == 2);
         rub();
-        CHECK(read() == gb(L"存档一") && field<uint16_t>(edit, 0x5A) == 1);
-        type("\x81\x40");  // a character the font does not have
-        CHECK(read() == gb(L"存档一"));
+        CHECK(read() == gb(L"中文一") && field<uint16_t>(edit, 0x5A) == 1);
         set("");
-        type(gb(std::wstring(30, L'字').c_str()));
+        type(system(std::wstring(30, L'字').c_str()));
         CHECK(read() == gb(std::wstring(19, L'字').c_str()));
         type("xyz");
         CHECK(read().size() == 39);
-        printf("names: typed with a Chinese keyboard\n");
-    } else printf("names: no Chinese keyboard here, typing not tested\n");
-    ActivateKeyboardLayout(before, 0);
+        printf("names: typed in code page %u\n", GetACP());
+    } else printf("names: code page %u has no Chinese, typing not tested\n", GetACP());
+    static int (__fastcall* typeAt)(void*, void*, unsigned) = reinterpret_cast<int(__fastcall*)(void*, void*, unsigned)>(code + 0xC0450);
+    static uint8_t screens[0xF800];  // the interface with a dialog open that has a text box
+    static void* editTable[0x100 / 4];
+    for (auto& entry : editTable) entry = reinterpret_cast<void*>(ignoreCall);
+    editTable[0x5C / 4] = code + 0x1CC060;
+    field<void*>(edit, 0) = editTable;
+    field<int>(screens, 0x614) = 1;
+    field<int>(screens + 0x7C, 0x594) = 2;
+    field<void*>(screens + 0x7C, 0x588) = edit;
+    WNDCLASSA kind{};
+    kind.lpszClassName = "names";
+    kind.lpfnWndProc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
+        if (m == WM_CHAR) return typeAt(screens, nullptr, static_cast<unsigned>(w)), 0;
+        return DefWindowProcA(h, m, w, l);
+    };
+    RegisterClassA(&kind);
+    HWND window = CreateWindowExA(WS_EX_TOOLWINDOW, "names", "", WS_POPUP, -900, -900, 9, 9, nullptr, nullptr, nullptr, nullptr);
+    SetActiveWindow(window);
+    set("");
+    CHECK(reinterpret_cast<WNDPROC>(GetWindowLongA(window, GWL_WNDPROC)) != kind.lpfnWndProc);  // the plugin listens
+    SendMessageA(window, WM_CHAR, 'a', 1);
+    CHECK(read() == "a");
+    if (!system(L"中").empty()) {
+        for (char c : system(L"中")) SendMessageA(window, WM_CHAR, static_cast<uint8_t>(c), 1);
+        CHECK(read() == "a" + gb(L"中"));
+    }
+    SendMessageA(window, WM_CHAR, 0x1B, 1);
+    CHECK(field<uint16_t>(edit, 0x5A) == (system(L"中").empty() ? 1 : 2));
+    DestroyWindow(window);
 }
 
 int main(int argc, char** argv) {

@@ -4,6 +4,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <imm.h>
 #include <mmsystem.h>
 #include <psapi.h>
 #include <algorithm>
@@ -1695,42 +1696,85 @@ void insert(uint8_t* edit, unsigned c) {
     g_insert(edit, nullptr, c);
 }
 
-// Two bytes in the code page of the keyboard, as one character of the font; 0 when the font does not have it.
-unsigned fontCode(UINT page, unsigned first, unsigned second) {
-    const char in[2] = {static_cast<char>(first), static_cast<char>(second)};
-    wchar_t wide[2];
+// A character as the font has it; 0 when it does not.
+unsigned fontCode(wchar_t c) {
     char out[4];
     BOOL lost = FALSE;
-    if (MultiByteToWideChar(page, MB_ERR_INVALID_CHARS, in, 2, wide, 2) != 1) return 0;
-    if (WideCharToMultiByte(kCodePage, WC_NO_BEST_FIT_CHARS, wide, 1, out, 4, nullptr, &lost) != 2 || lost) return 0;
+    if (WideCharToMultiByte(kCodePage, WC_NO_BEST_FIT_CHARS, &c, 1, out, 4, nullptr, &lost) != 2 || lost) return 0;
     const unsigned a = static_cast<uint8_t>(out[0]), b = static_cast<uint8_t>(out[1]);
     return isLead(a) && isTrail(b) ? a << 8 | b : 0;
 }
 
-// Windows sends a Chinese character as two messages of one byte, in the code page of the keyboard language.
-void typed(uint8_t* edit, unsigned c, UINT page) {
+// Windows sends a character to this game as one or two bytes in the code page of the system, whatever the
+// language of the keyboard, and as "?" when that code page does not have it: most simplified characters on a
+// Japanese system. So the text is taken from the input method itself, which has it in Unicode, and each of
+// its characters goes to the game's window procedure when the message for it arrives.
+WNDPROC g_windowProc;
+std::wstring g_composed;  // what the input method finished and the game does not have yet
+std::wstring g_sent;      // the characters behind the messages on their way: the game may hand them on later
+LRESULT CALLBACK composed(HWND window, UINT message, WPARAM w, LPARAM l) {
+    if (message == WM_IME_COMPOSITION && l & GCS_RESULTSTR) {
+        g_composed.clear();
+        if (HIMC context = ImmGetContext(window)) {
+            const LONG size = ImmGetCompositionStringW(context, GCS_RESULTSTR, nullptr, 0);
+            if (size > 0) {
+                g_composed.resize(size / sizeof(wchar_t));
+                ImmGetCompositionStringW(context, GCS_RESULTSTR, &g_composed[0], size);
+            }
+            ImmReleaseContext(window, context);
+        }
+    } else if (message == WM_IME_CHAR && !g_composed.empty()) {
+        const wchar_t c = g_composed[0];
+        g_composed.erase(0, 1);
+        const unsigned code = c < 0x80 ? c : fontCode(c);
+        if (!code) return 0;
+        g_sent += static_cast<wchar_t>(code);
+        CallWindowProcA(g_windowProc, window, WM_CHAR, code > 0xFF ? code >> 8 : code, 1);
+        return 0;
+    }
+    return CallWindowProcA(g_windowProc, window, message, w, l);
+}
+void watchInputMethod() {
+    HWND window = GetActiveWindow();
+    DWORD process = 0;
+    if (g_windowProc || !window) return;
+    GetWindowThreadProcessId(window, &process);
+    if (process != GetCurrentProcessId() || IsWindowUnicode(window)) return;
+    g_windowProc = reinterpret_cast<WNDPROC>(GetWindowLongA(window, GWL_WNDPROC));
+    SetWindowLongA(window, GWL_WNDPROC, reinterpret_cast<LONG>(composed));
+}
+
+// Characters that come without an input method: single bytes, or two halves in the code page of the system.
+void __fastcall insertHook(uint8_t* edit, void*, unsigned c) {
+    watchInputMethod();
     c &= 0xFF;
+    if (!g_sent.empty()) {
+        const unsigned code = g_sent[0];
+        if (c == (code > 0xFF ? code >> 8 : code)) {
+            g_sent.erase(0, 1);
+            return insert(edit, code);
+        }
+        g_sent.clear();  // they went elsewhere
+    }
     const unsigned first = g_edit == edit ? g_firstHalf : 0;
     g_firstHalf = 0;
     if (first) {
-        if (unsigned whole = fontCode(page, first, c)) insert(edit, whole);
-    } else if (c >= 0x80 && IsDBCSLeadByteEx(page, static_cast<BYTE>(c))) {
+        const char in[2] = {static_cast<char>(first), static_cast<char>(c)};
+        wchar_t wide[2];
+        if (MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, in, 2, wide, 2) != 1) return;
+        if (unsigned whole = fontCode(wide[0])) insert(edit, whole);
+    } else if (c >= 0x80 && IsDBCSLeadByte(static_cast<BYTE>(c))) {
         g_edit = edit;
         g_firstHalf = c;
     } else {
         insert(edit, c);
     }
 }
-void __fastcall insertHook(uint8_t* edit, void*, unsigned c) {
-    UINT page = 0;
-    const LCID language = LOWORD(reinterpret_cast<uintptr_t>(GetKeyboardLayout(0)));
-    if (!GetLocaleInfoW(language, LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER, reinterpret_cast<LPWSTR>(&page), 2) || !page)
-        page = GetACP();
-    typed(edit, c, page);
-}
 
 // The cursor goes behind the last character. Runs after the new text is in place.
 void __cdecl placeCursor(uint8_t* edit) {
+    watchInputMethod();
+    g_sent.clear();
     g_firstHalf = 0;
     const WideString* text = textOf(edit);
     cursor(edit) = text ? static_cast<uint16_t>(text->end - text->begin) : 0;
@@ -1748,17 +1792,40 @@ __declspec(naked) void cursorHook() {
     }
 }
 
+// The interface drops every character below a space before a dialog gets it, and takes the bytes from 80h on
+// for negative numbers. With a dialog open ([esi+614h]) they pass; elsewhere nothing changes.
+void* g_dropped;
+__declspec(naked) void characterHook() {
+    __asm {
+        mov esi, ecx
+        mov eax, [esi + 614h]
+        cmp bl, 20h
+        jb drop
+        cmp bl, 80h
+        jb pass
+        test eax, eax
+        jnz pass
+    drop:
+        add esp, 4
+        jmp g_dropped
+    pass:
+        ret
+    }
+}
+
 bool keepCharacters(HMODULE shell) {
     auto base = reinterpret_cast<uint8_t*>(shell);
     static const uint8_t kGet[] = {0x8B, 0x01, 0xFF, 0x50, 0x30};             // mov eax, [ecx]; call [eax+30h]
     static const uint8_t kGetAgain[] = {0x8B, 0x11, 0x46, 0xFF, 0x52, 0x30};  // mov edx, [ecx]; inc esi; call [edx+30h]
     static const uint8_t kCursor[] = {0x66, 0x89, 0x56, 0x5A, 0x85, 0xC9};    // mov [esi+5Ah], dx; test ecx, ecx
-    uint8_t *copy = base + 0x1CBAF8, *length = base + 0x1CB55C, *store = base + 0x1CB56D, *place = base + 0x1CBA13, *add = base + 0x1CC0FA;
+    uint8_t *copy = base + 0x1CBAF8, *length = base + 0x1CB55C, *store = base + 0x1CB56D, *place = base + 0x1CBA13, *add = base + 0x1CC0FA, *filter = base + 0xC0456;
+    static const uint8_t kFilter[] = {0x80, 0xFB, 0x20, 0x8B, 0xF1, 0x7C, 0x57, 0x8B, 0x86, 0x14, 0x06, 0x00, 0x00};  // cmp bl, 20h; mov esi, ecx; jl; mov eax, [esi+614h]
     if (!matches(copy, kGet, sizeof kGet) || !matches(length, kGet, sizeof kGet) || !matches(store, kGetAgain, sizeof kGetAgain) ||
-        !matches(place, kCursor, sizeof kCursor) || !callsTo(add, base + 0x1CBC40))
+        !matches(place, kCursor, sizeof kCursor) || !callsTo(add, base + 0x1CBC40) || !matches(filter, kFilter, sizeof kFilter))
         return false;
+    g_dropped = base + 0xC04B4;
     g_insert = reinterpret_cast<InsertFn>(base + 0x1CBC40);
-    if (!redirect(copy, splitText) || !redirect(length, splitText) || !branch(place, 6, 0xE8, cursorHook) || !redirect(add, insertHook)) return false;
+    if (!redirect(copy, splitText) || !redirect(length, splitText) || !branch(place, 6, 0xE8, cursorHook) || !redirect(add, insertHook) || !branch(filter, sizeof kFilter, 0xE8, characterHook)) return false;
     DWORD old;
     if (!branch(store, 6, 0xE8, reinterpret_cast<void (*)()>(splitText)) || !VirtualProtect(store, 6, PAGE_EXECUTE_READWRITE, &old)) return false;
     store[5] = 0x46;  // inc esi
@@ -1771,15 +1838,15 @@ bool keepCharacters(HMODULE shell) {
 // that the menus put beside their models. The two original pages with a figure switch the option on while
 // they are open; the figure that Killer App Mod added to the main menu does not, and its head, which gets
 // nothing but the light of the lamp, is black. Here the lamps count whenever a list of objects is drawn,
-// which is how the menus draw. The levels are drawn in another way and keep to the option.
+// which is how the menus draw. (The option itself cannot be switched: the renderer reads it anew each time.) The levels are drawn in another way and keep to the option.
 using DrawListFn = bool(__fastcall*)(void*, void*, void*, int, void**, int, float);
 DrawListFn g_drawList;
+bool g_drawingList;
+int __cdecl lampsCount() { return g_drawingList || *reinterpret_cast<int*>(0x5DAC2C); }  // in place of reading the option
 bool __fastcall drawLitList(void* self, void* edx, void* camera, int mode, void** objects, int count, float time) {
-    int& lights = *reinterpret_cast<int*>(0x5DAC2C);
-    const int option = lights;
-    lights = 1;
+    g_drawingList = true;
     const bool drawn = g_drawList(self, edx, camera, mode, objects, count, time);
-    lights = option;
+    g_drawingList = false;
     return drawn;
 }
 
@@ -1792,7 +1859,7 @@ bool lightMenus(HMODULE engine) {
         !matches(reinterpret_cast<uint8_t*>(0x54D470), kOption, sizeof kOption))
         return false;
     g_drawList = reinterpret_cast<DrawListFn>(0x40F430);
-    return redirect(call, drawLitList);
+    return redirect(call, drawLitList) && redirect(reinterpret_cast<uint8_t*>(0x54D470), lampsCount);
 }
 
 void hookShell(HMODULE shell, ShellHooks& done) {
